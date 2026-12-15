@@ -1,0 +1,13 @@
+{
+  "a": 0.1568,
+  "b": 0.1657,
+  "c": 0.2352,
+  "phi": 0.6106,
+  "phi_noise": 0.2626,
+  "rho_chain": 0.0246,
+  "rho_store": 0.052,
+  "rho_item": 0.0799,
+  "rho_lag1": 0.3,
+  "score_variance": 0.9971,
+  "n_days": 28
+}
