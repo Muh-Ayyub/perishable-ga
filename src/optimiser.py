@@ -226,8 +226,11 @@ def make_children_fn(pb, p_cross=0.9, p_gene=0.0005, p_series=0.005, n_transfers
 # ----------------------------------------------------------------------------
 # Running the optimiser on one window
 # ----------------------------------------------------------------------------
-def optimise(pb, scenario_fn, pop_size=100, generations=150, seed=0, verbose=True):
-    """scenario_fn(gen) -> demand (N, ns, ni, nd): the fresh scenario batch for that generation."""
+def optimise(pb, scenario_fn, pop_size=100, generations=150, seed=0, verbose=True, on_generation=None):
+    """scenario_fn(gen) -> demand (N, ns, ni, nd): the fresh scenario batch for that generation.
+
+    on_generation(gen, pop, F), if given, is called after every generation (used to track convergence).
+    """
     rng = np.random.default_rng(seed)
     history = []
     t0 = time.time()
@@ -241,6 +244,8 @@ def optimise(pb, scenario_fn, pop_size=100, generations=150, seed=0, verbose=Tru
         front = F[ranks == 0]
         history.append(dict(gen=gen, front_size=len(front), best_profit=-front[:, 0].min(),
                             lowest_waste=front[:, 1].min(), lowest_cvar_loss=front[:, 2].min()))
+        if on_generation is not None:
+            on_generation(gen, pop, F)
         if verbose and (gen % 10 == 0 or gen == generations):
             print(f"  gen {gen:>4}: front {len(front):>3} plans | best profit {-front[:, 0].min():>10,.0f} | "
                   f"lowest waste {front[:, 1].min():>8,.0f} | {time.time() - t0:5.0f}s")

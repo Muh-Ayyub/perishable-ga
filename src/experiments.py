@@ -1,0 +1,459 @@
+"""M6 - Experiments: is the GA really better, and is the difference more than luck?
+
+For every test window (4) and every random seed (default 5) it runs and scores:
+
+    GA              NSGA-II (optimiser.py)
+    Starting plans  the GA's own generation-0 population, with no evolution (ablation: "did evolution help?")
+    Random search   the same number of plan evaluations as the GA, random plans, keep the non-dominated ones
+    Simple plans    order forecast quantile q25 / q50 / q75 / q90   (one set per window, no randomness)
+    ML policy       a gradient-boosting model trained to output the order quantity directly, at the
+                    cost-based "critical ratio" level (one plan per window, no randomness)
+
+Every method's final plans are re-scored on the SAME 500 unseen scenarios per window and replayed on what
+really happened. One number per method and run = normalised hypervolume (bigger = better set of trade-offs).
+A Wilcoxon signed-rank test then asks whether the GA's hypervolume beats each rival consistently.
+
+Commands (run from the project root):
+    python src/experiments.py prepare                       # trains the ML policy, scores the fixed plans (~2 min)
+    python src/experiments.py run --windows 0 1 2 3         # the long part; resumable, safe to stop and restart
+    python src/experiments.py analyse                       # tables, tests and plots from whatever has finished
+
+To use several CPU cores, open one terminal per window and run e.g.  python src/experiments.py run --windows 2
+"""
+import argparse
+import json
+import time
+from pathlib import Path
+
+import joblib
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from scipy.stats import wilcoxon
+from sklearn.ensemble import HistGradientBoostingRegressor
+
+import forecaster as fc
+import optimiser as op
+import scenarios as sc
+import simulator as sm
+
+OUT_DIR = Path("results/experiments")
+ML_PATH = fc.MODEL_DIR / "ml_newsvendor.joblib"
+SETTINGS = dict(pop=60, gens=100, scenarios=40, heldout=500, conv_scenarios=60, conv_every=10)
+SIMPLE_LEVELS = {"q25": 0.25, "q50": 0.50, "q75": 0.75, "q90": 0.90}
+HELD_OUT_SEED = op.HELD_OUT_BASE + 5000      # + window index; training seeds are seed * 10_000 + generation
+CONV_SEED = op.HELD_OUT_BASE + 6000
+METHODS = ["GA", "Starting plans", "Random search", "Simple plans", "ML policy"]
+
+
+# ----------------------------------------------------------------------------
+# The "basic ML" comparator: predict the order quantity directly
+# ----------------------------------------------------------------------------
+def critical_ratio(econ):
+    """One-day newsvendor level: underage cost / (underage + overage cost), as shares of the price.
+
+    Missing a sale costs the lost margin plus the penalty; an extra unit costs what we paid plus transport.
+    (It ignores that leftovers can still sell tomorrow, so the true best level is a little higher.)
+    """
+    under = 1 - econ.cost_frac - econ.transport_frac + econ.penalty_frac
+    over = econ.cost_frac + econ.transport_frac
+    return under / (under + over)
+
+
+_FEATURES = {}
+
+
+def feature_table():
+    """The full feature table, built once per process exactly as the forecaster builds it."""
+    if "df" not in _FEATURES:
+        df = fc.load_data()
+        masks, info = fc.split_masks(df)
+        df = fc.build_features(df, price_ref_end=info["valid_start"] - pd.Timedelta(days=1))
+        _FEATURES.update(df=df, masks=masks)
+    return _FEATURES["df"], _FEATURES["masks"]
+
+
+def train_ml_policy(econ, path=ML_PATH, max_rounds=300):
+    """One gradient-boosting model, trained with quantile loss at the critical ratio, on the training period."""
+    alpha = critical_ratio(econ)
+    df, masks = feature_table()
+    train, valid = df[masks["train"]], df[masks["valid"]]
+    model = HistGradientBoostingRegressor(
+        loss="quantile", quantile=alpha, learning_rate=0.05, max_iter=max_rounds, max_leaf_nodes=63,
+        min_samples_leaf=100, l2_regularization=1.0, categorical_features="from_dtype",
+        early_stopping=False, random_state=fc.SEED)
+    model.fit(train[fc.FEATURES], train["units"])
+    scores = [fc.pinball(valid["units"].values, p, alpha) for p in model.staged_predict(valid[fc.FEATURES])]
+    bundle = {"model": model, "rounds": int(np.argmin(scores)) + 1, "alpha": alpha}
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(str(path) + ".tmp")
+    joblib.dump(bundle, tmp)
+    tmp.replace(path)
+    print(f"ML policy trained: quantile {alpha:.2f}, {bundle['rounds']} rounds, validation pinball {min(scores):.4f}")
+    return bundle
+
+
+def load_ml_policy(econ, path=ML_PATH):
+    if Path(path).exists():
+        return joblib.load(path)
+    return train_ml_policy(econ, path)
+
+
+def ml_policy_plan(pb, bundle):
+    """Whole cases to order = the model's predicted quantile for each store x item x day, then repaired."""
+    df, _ = feature_table()
+    rows = df[df["date"].isin(pb.dates) & df["store_id"].isin(pb.stores) & df["item_id"].isin(pb.items)]
+    ns, ni, nd = pb.shape
+    if len(rows) != ns * ni * nd:
+        raise ValueError("Feature rows do not cover the window exactly.")
+    for i, level in enumerate(bundle["model"].staged_predict(rows[fc.FEATURES]), start=1):
+        if i == bundle["rounds"]:
+            pred = np.clip(level, 0, None)
+            break
+    units = pred.reshape(ns, ni, nd)
+    cases = np.rint(units / pb.econ.case_pack).astype(np.int64)
+    return sm.repair(cases, pb)
+
+
+# ----------------------------------------------------------------------------
+# Scoring helpers
+# ----------------------------------------------------------------------------
+def held_out_eval(plans, pb, demand):
+    """Score plans on unseen scenarios and on the real outcome."""
+    res = sm.simulate(plans, demand, pb)
+    rep = sm.replay(plans, pb)
+    return {"obj": sm.objectives(res, pb.econ.cvar_alpha), "real_profit": rep["profit"][:, 0],
+            "real_waste": rep["waste_cost"][:, 0], "fill": res["fill_rate"].mean(axis=1)}
+
+
+def random_plans(pb, m, rng):
+    """m random plans: a random overall order level per plan, jittered per store-item row, then repaired."""
+    ns, ni, nd = pb.shape
+    out = []
+    for _ in range(m):
+        base = rng.uniform(0.15, 0.95)
+        lev = np.clip(base + rng.normal(0, 0.12, (ns, ni, 1)), 0.05, 0.95)
+        out.append(op.level_plan(pb, lev))
+    return sm.repair(np.stack(out), pb)
+
+
+def random_search(pb, n_evals, cap, seed, demand, chunk=200):
+    """Evaluate n_evals random plans on ONE fixed training batch; keep the non-dominated ones (at most cap)."""
+    rng = np.random.default_rng(seed + 12_345)
+    keep_p, keep_f = None, None
+    done = 0
+    while done < n_evals:
+        m = min(chunk, n_evals - done)
+        cand = random_plans(pb, m, rng)
+        f = sm.objectives(sm.simulate(cand, demand, pb), pb.econ.cvar_alpha)
+        P = cand if keep_p is None else np.concatenate([keep_p, cand])
+        F = f if keep_f is None else np.concatenate([keep_f, f])
+        idx = np.where(op.non_dominated_sort(F) == 0)[0]
+        if len(idx) > cap:
+            idx = idx[op.select_survivors(F[idx], cap)]
+        keep_p, keep_f = P[idx], F[idx]
+        done += m
+    return keep_p, keep_f
+
+
+def run_methods(pb, window, params, seed, s, demand_h, demand_conv):
+    """Run GA, starting plans and random search for one window and seed; return arrays ready to save."""
+    pop_n, gens = s["pop"], s["gens"]
+
+    def scenario_fn(gen):
+        return sc.generate_scenarios(window, params, s["scenarios"], seed=seed * 10_000 + gen).demand
+
+    conv_gen, conv_obj = [], []
+
+    def hook(gen, pop, F):
+        if gen % s["conv_every"] == 0 or gen == gens:
+            conv_gen.append(gen)
+            conv_obj.append(sm.objectives(sm.simulate(pop, demand_conv, pb), pb.econ.cvar_alpha))
+
+    t0 = time.time()
+    pop, _, _ = op.optimise(pb, scenario_fn, pop_n, gens, seed, verbose=False, on_generation=hook)
+    ga_seconds = time.time() - t0
+    ga = held_out_eval(pop, pb, demand_h)
+
+    start_pop = op.initial_population(pb, pop_n, np.random.default_rng(seed))   # identical to the GA's generation 0
+    st = held_out_eval(start_pop, pb, demand_h)
+
+    n_evals = pop_n + gens * 2 * pop_n                                          # the GA's evaluation budget
+    t0 = time.time()
+    train_batch = sc.generate_scenarios(window, params, s["scenarios"], seed=seed * 10_000 + 9_000).demand
+    rs_plans, _ = random_search(pb, n_evals, pop_n, seed, train_batch)
+    rs_seconds = time.time() - t0
+    rs = held_out_eval(rs_plans, pb, demand_h)
+
+    out = {"conv_gen": np.array(conv_gen), "conv_obj": np.stack(conv_obj),
+           "ga_seconds": ga_seconds, "rs_seconds": rs_seconds, "n_evals": n_evals}
+    for name, r in (("ga", ga), ("start", st), ("rs", rs)):
+        for k, v in r.items():
+            out[f"{name}_{k}"] = v
+    return out
+
+
+def baseline_arrays(pb, ml_plan, demand_h):
+    plans = np.stack([sm.repair(op.level_plan(pb, l), pb) for l in SIMPLE_LEVELS.values()])
+    simple = held_out_eval(plans, pb, demand_h)
+    ml = held_out_eval(ml_plan[None], pb, demand_h)
+    out = {}
+    for name, r in (("simple", simple), ("ml", ml)):
+        for k, v in r.items():
+            out[f"{name}_{k}"] = v
+    return out
+
+
+def save_npz(path, arrays, settings):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(str(path) + ".tmp.npz")
+    np.savez_compressed(tmp, settings=np.array(json.dumps(settings)), **arrays)
+    tmp.replace(path)
+
+
+# ----------------------------------------------------------------------------
+# Commands: prepare / run
+# ----------------------------------------------------------------------------
+def window_setup(window_index, settings):
+    data = pd.read_csv(fc.DATA_PATH, parse_dates=["date"])
+    forecasts = pd.read_csv(fc.FORECAST_PATH, parse_dates=["date"])
+    params = sc.load_params()
+    start, window = list(sc.plan_windows(forecasts))[window_index]
+    pb = sm.build_problem(window, data)
+    demand_h = sc.generate_scenarios(window, params, settings["heldout"], seed=HELD_OUT_SEED + window_index).demand
+    demand_c = sc.generate_scenarios(window, params, settings["conv_scenarios"], seed=CONV_SEED + window_index).demand
+    return start, window, params, pb, demand_h, demand_c
+
+
+def cmd_prepare(windows, settings, out_dir=OUT_DIR, force=False):
+    bundle = load_ml_policy(sm.Economics())
+    for w in windows:
+        path = out_dir / f"w{w}_base.npz"
+        if path.exists() and not force:
+            print(f"window {w}: fixed plans already scored")
+            continue
+        start, window, params, pb, demand_h, _ = window_setup(w, settings)
+        arrays = baseline_arrays(pb, ml_policy_plan(pb, bundle), demand_h)
+        save_npz(path, arrays, {"heldout": settings["heldout"]})        # these plans do not depend on pop/gens
+        print(f"window {w} ({start.date()}): scored the simple plans and the ML policy")
+
+
+def cmd_run(windows, seeds, settings, out_dir=OUT_DIR, force=False):
+    cmd_prepare(windows, settings, out_dir)
+    for w in windows:
+        start, window, params, pb, demand_h, demand_c = window_setup(w, settings)
+        for seed in seeds:
+            path = out_dir / f"w{w}_s{seed}.npz"
+            if path.exists() and not force:
+                print(f"window {w} seed {seed}: done already, skipping")
+                continue
+            t0 = time.time()
+            print(f"window {w} ({start.date()}) seed {seed}: running ...", flush=True)
+            arrays = run_methods(pb, window, params, seed, settings, demand_h, demand_c)
+            save_npz(path, arrays, settings)
+            print(f"  finished in {(time.time() - t0) / 60:.1f} min "
+                  f"(GA {arrays['ga_seconds'] / 60:.1f} min, random search {arrays['rs_seconds'] / 60:.1f} min)", flush=True)
+
+
+# ----------------------------------------------------------------------------
+# Analysis
+# ----------------------------------------------------------------------------
+def load_results(out_dir=OUT_DIR):
+    runs, base, run_settings, held = {}, {}, set(), set()
+    for f in sorted(Path(out_dir).glob("w*_*.npz")):
+        z = dict(np.load(f))
+        cfg = json.loads(str(z.pop("settings")))
+        held.add(cfg["heldout"])
+        name = f.stem
+        w = int(name.split("_")[0][1:])
+        if name.endswith("_base"):
+            base[w] = z
+        else:
+            run_settings.add(json.dumps(cfg, sort_keys=True))
+            runs[(w, int(name.split("_s")[1]))] = z
+    if len(run_settings) > 1 or len(held) > 1:
+        print("WARNING: result files were produced with different settings (mixing them is not a fair comparison):",
+              run_settings, "held-out sizes", held)
+    return runs, base
+
+
+def nd_front(F):
+    return F[op.non_dominated_sort(F) == 0]
+
+
+def reference_box(fronts, margin=0.10):
+    """Ideal corner and a slightly-worse-than-nadir reference corner of the combined non-dominated set."""
+    allf = nd_front(np.concatenate(fronts))
+    lo, hi = allf.min(axis=0), allf.max(axis=0)
+    span = np.maximum(hi - lo, 1e-9)
+    return lo, hi + margin * span
+
+
+def hv_norm(F, lo, ref, n=200_000, seed=0):
+    return op.hypervolume(nd_front(F), lo, ref, n, seed) / float(np.prod(ref - lo))
+
+
+def method_arrays(runs, base, w, seed, method):
+    key = {"GA": "ga", "Starting plans": "start", "Random search": "rs", "Simple plans": "simple", "ML policy": "ml"}[method]
+    src = base[w] if method in ("Simple plans", "ML policy") else runs[(w, seed)]
+    return src[f"{key}_obj"], src[f"{key}_real_profit"], src[f"{key}_real_waste"]
+
+
+def dominated_share(F_plans, F_by):
+    """Share of plans in F_plans that are dominated by at least one plan of F_by."""
+    le = (F_by[:, None, :] <= F_plans[None]).all(axis=2)
+    lt = (F_by[:, None, :] < F_plans[None]).any(axis=2)
+    return float((le & lt).any(axis=0).mean())
+
+
+def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
+    runs, base = load_results(out_dir)
+    if not runs:
+        print("No finished runs found. Run:  python src/experiments.py run")
+        return None
+    windows = sorted({w for w, _ in runs})
+    missing = [w for w in windows if w not in base]
+    if missing:
+        raise SystemExit(f"Missing fixed-plan results for windows {missing}; run the 'prepare' command.")
+
+    boxes = {}
+    for w in windows:
+        fronts = [base[w]["simple_obj"], base[w]["ml_obj"]]
+        for (ww, s), z in runs.items():
+            if ww == w:
+                fronts += [z["ga_obj"], z["start_obj"], z["rs_obj"]]
+        boxes[w] = reference_box(fronts)
+
+    rows, dom_rows = [], []
+    for (w, s) in sorted(runs):
+        lo, ref = boxes[w]
+        for m in METHODS:
+            F, rp, rw = method_arrays(runs, base, w, s, m)
+            nd = op.non_dominated_sort(F) == 0
+            best = int(np.argmin(F[:, 0]))
+            rows.append(dict(window=w, seed=s, method=m, hv=hv_norm(F, lo, ref, hv_samples), n_plans=int(nd.sum()),
+                             best_profit=-F[:, 0].min(), lowest_waste=F[:, 1].min(), lowest_cvar_loss=F[:, 2].min(),
+                             real_profit_of_best=rp[best], real_waste_of_best=rw[best]))
+        ga = nd_front(runs[(w, s)]["ga_obj"])
+        dom_rows.append(dict(window=w, seed=s,
+                             simple_dominated=dominated_share(base[w]["simple_obj"], ga),
+                             ml_dominated=dominated_share(base[w]["ml_obj"], ga),
+                             start_dominated=dominated_share(nd_front(runs[(w, s)]["start_obj"]), ga),
+                             rs_dominated=dominated_share(nd_front(runs[(w, s)]["rs_obj"]), ga)))
+    df = pd.DataFrame(rows)
+    dom = pd.DataFrame(dom_rows)
+
+    tests = []
+    for other in METHODS[1:]:
+        piv = df[df["method"].isin(["GA", other])].pivot_table(index=["window", "seed"], columns="method", values="hv")
+        scopes = [("all windows", piv)] + [(f"window {w}", piv.xs(w, level="window")) for w in windows]
+        for label, p in scopes:
+            d = (p["GA"] - p[other]).to_numpy()
+            try:
+                pval = wilcoxon(d, alternative="greater").pvalue if np.any(d != 0) else 1.0
+            except ValueError:
+                pval = float("nan")
+            tests.append(dict(rival=other, scope=label, n_pairs=len(d), ga_wins=int((d > 0).sum()),
+                              mean_hv_gap=float(d.mean()), p_value=float(pval)))
+    tests = pd.DataFrame(tests)
+
+    results_dir = Path(results_dir)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    df.to_csv(results_dir / "experiments_summary.csv", index=False)
+    tests.to_csv(results_dir / "experiments_tests.csv", index=False)
+    dom.to_csv(results_dir / "experiments_dominance.csv", index=False)
+
+    summary = df.groupby("method").agg(
+        hypervolume=("hv", "mean"), hv_sd=("hv", "std"), plans_on_front=("n_plans", "mean"),
+        best_profit=("best_profit", "mean"), lowest_waste=("lowest_waste", "mean"),
+        real_profit_of_best=("real_profit_of_best", "mean")).reindex(METHODS)
+    n_runs = len(runs)
+    with pd.option_context("display.width", 200, "display.float_format", "{:,.3f}".format):
+        print(f"\n{n_runs} finished runs over windows {windows}. Normalised hypervolume (bigger is better) and friends:")
+        print(summary)
+        print("\nWilcoxon signed-rank, one-sided: is the GA's hypervolume larger than the rival's?")
+        print(tests.to_string(index=False))
+        print("\nShare of the rival's plans that some GA plan dominates (mean over runs):")
+        print(dom[["simple_dominated", "ml_dominated", "start_dominated", "rs_dominated"]].mean().to_string())
+        print(f"\nGA time per run: {np.mean([z['ga_seconds'] for z in runs.values()]) / 60:.1f} min; "
+              f"random search: {np.mean([z['rs_seconds'] for z in runs.values()]) / 60:.1f} min")
+
+    # ---- plots ----
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    data = [df[df["method"] == m]["hv"].to_numpy() for m in METHODS]
+    ax.boxplot(data, tick_labels=METHODS, showmeans=True)
+    ax.set_ylabel("normalised hypervolume (higher is better)")
+    ax.set_title("Quality of each method's set of plans, all windows and seeds")
+    plt.setp(ax.get_xticklabels(), rotation=15)
+    fig.tight_layout()
+    fig.savefig(results_dir / "experiments_hypervolume.png", dpi=130)
+    plt.close(fig)
+
+    fig, axes = plt.subplots(1, len(windows), figsize=(4.6 * len(windows), 4.2), squeeze=False)
+    first_seed = {w: min(s for ww, s in runs if ww == w) for w in windows}
+    for ax, w in zip(axes[0], windows):
+        z, b = runs[(w, first_seed[w])], base[w]
+        for key, lab, col in (("rs", "random search", "tab:gray"), ("start", "starting plans", "tab:orange"),
+                              ("ga", "GA", "tab:blue")):
+            f = nd_front(z[f"{key}_obj"])
+            ax.scatter(f[:, 1], -f[:, 0], s=14, color=col, label=lab, alpha=0.8)
+        ax.scatter(b["simple_obj"][:, 1], -b["simple_obj"][:, 0], marker="x", color="red", s=50, label="simple plans")
+        ax.scatter(b["ml_obj"][:, 1], -b["ml_obj"][:, 0], marker="D", color="green", s=40, label="ML policy")
+        ax.set_title(f"window {w}, seed {first_seed[w]}")
+        ax.set_xlabel("expected waste cost")
+        ax.set_ylabel("expected profit")
+    axes[0][0].legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(results_dir / "experiments_fronts.png", dpi=130)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(7, 4.2))
+    for w in windows:
+        lo, ref = boxes[w]
+        curves = []
+        for (ww, s), z in runs.items():
+            if ww == w:
+                curves.append([hv_norm(o, lo, ref, 50_000) for o in z["conv_obj"]])
+                gens = z["conv_gen"]
+        curves = np.array(curves)
+        line, = ax.plot(gens, curves.mean(axis=0), label=f"window {w}")
+        ax.fill_between(gens, curves.min(axis=0), curves.max(axis=0), alpha=0.15, color=line.get_color())
+    ax.set_xlabel("generation")
+    ax.set_ylabel("normalised hypervolume on fixed unseen scenarios")
+    ax.set_title("GA convergence (mean and min-max over seeds)")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(results_dir / "experiments_convergence.png", dpi=130)
+    plt.close(fig)
+    print("\nSaved results/experiments_summary.csv, experiments_tests.csv, experiments_dominance.csv "
+          "and experiments_hypervolume/fronts/convergence.png")
+    return df, tests, dom
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("prepare", "run"):
+        p = sub.add_parser(name)
+        p.add_argument("--windows", type=int, nargs="+", default=[0, 1, 2, 3])
+        p.add_argument("--pop", type=int, default=SETTINGS["pop"])
+        p.add_argument("--gens", type=int, default=SETTINGS["gens"])
+        p.add_argument("--scenarios", type=int, default=SETTINGS["scenarios"])
+        p.add_argument("--heldout", type=int, default=SETTINGS["heldout"])
+        p.add_argument("--force", action="store_true")
+        if name == "run":
+            p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
+    sub.add_parser("analyse")
+    a = parser.parse_args()
+    if a.cmd == "analyse":
+        analyse()
+    else:
+        s = dict(SETTINGS, pop=a.pop, gens=a.gens, scenarios=a.scenarios, heldout=a.heldout)
+        if a.cmd == "prepare":
+            cmd_prepare(a.windows, s, force=a.force)
+        else:
+            cmd_run(a.windows, a.seeds, s, force=a.force)
