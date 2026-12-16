@@ -20,6 +20,7 @@ Commands (run from the project root):
     python src/experiments.py prepare                       # trains the ML policy, scores the fixed plans (~2 min)
     python src/experiments.py run --windows 0 1 2 3         # the long part; resumable, safe to stop and restart
     python src/experiments.py runnoml --windows 0 1 2 3     # optional extra method (skips finished runs)
+    python src/experiments.py checknoml                     # sanity check of the no-ML variant (about 1 minute)
     python src/experiments.py analyse                       # tables, tests and plots from whatever has finished
 
 To use several CPU cores, open one terminal per window and run e.g.  python src/experiments.py run --windows 2
@@ -318,6 +319,53 @@ def cmd_runnoml(windows, seeds, settings, out_dir=OUT_DIR, force=False):
             print(f"  finished in {arrays['noml_seconds'] / 60:.1f} min", flush=True)
 
 
+def bias_ratio(actual, available, q50):
+    """Real units sold divided by the forecast median, over days the item was available (1.0 = unbiased)."""
+    return float(actual[available].sum() / max(q50[available].sum(), 1e-9))
+
+
+def noml_check(pb, window_base, demand_h, noml_runs):
+    """Is the no-ML GA doing its job? Compare it with the plain order rules from the SAME weekday baseline.
+
+    If the GA beats its own starting rules, the optimiser works and the gap to the ML version is the demand model.
+    """
+    q_base = sc.window_cubes(window_base)[4]
+    pb_base = dataclasses.replace(pb, q=q_base)
+    plans = np.stack([sm.repair(op.level_plan(pb_base, l), pb) for l in SIMPLE_LEVELS.values()])
+    rules = held_out_eval(plans, pb, demand_h)
+    best = int(np.argmin(rules["obj"][:, 0]))
+    ga_exp = np.mean([-z["noml_obj"][:, 0].min() for z in noml_runs])
+    ga_real = np.mean([z["noml_real_profit"][int(np.argmin(z["noml_obj"][:, 0]))] for z in noml_runs])
+    return {"bias_forecaster": bias_ratio(pb.actual, pb.available, pb.q[..., fc.QUANTILES.index(0.50)]),
+            "bias_weekday_baseline": bias_ratio(pb.actual, pb.available, q_base[..., fc.QUANTILES.index(0.50)]),
+            "baseline_rules_expected_profit": -rules["obj"][best, 0], "ga_no_ml_expected_profit": ga_exp,
+            "baseline_rules_real_profit": rules["real_profit"][best], "ga_no_ml_real_profit": ga_real}
+
+
+def cmd_checknoml(windows, settings, out_dir=OUT_DIR):
+    rows = []
+    for w in windows:
+        files = sorted(Path(out_dir).glob(f"w{w}_s*_noml.npz"))
+        if not files:
+            print(f"window {w}: no no-ML results found, skipping")
+            continue
+        start, window, params, pb, demand_h, _ = window_setup(w, settings)
+        runs = [dict(np.load(f)) for f in files]
+        rows.append(dict(window=w, n_runs=len(runs), **noml_check(pb, baseline_window_frame(window), demand_h, runs)))
+    df = pd.DataFrame(rows).set_index("window")
+    with pd.option_context("display.width", 220, "display.float_format", "{:,.3f}".format):
+        print("\nBias = real units sold / forecast median (1.0 is unbiased; below 1 means the forecast is too high).")
+        print("Profit columns compare the weekday baseline's own simple order rules with the GA built on it.\n")
+        print(df.T)
+    gap = df["ga_no_ml_expected_profit"] - df["baseline_rules_expected_profit"]
+    print("\nExpected-profit gain of the no-ML GA over its own baseline order rules, per window:")
+    print(gap.round(0).to_string())
+    ok = int((gap >= -1e-6).sum())
+    print(f"\nThe no-ML GA is at least as good as its own baseline rules in {ok} of {len(df)} windows "
+          f"(0 gain would mean the search found nothing beyond its seeded rules).")
+    return df
+
+
 # ----------------------------------------------------------------------------
 # Analysis
 # ----------------------------------------------------------------------------
@@ -512,7 +560,7 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("prepare", "run", "runnoml"):
+    for name in ("prepare", "run", "runnoml", "checknoml"):
         p = sub.add_parser(name)
         p.add_argument("--windows", type=int, nargs="+", default=[0, 1, 2, 3])
         p.add_argument("--pop", type=int, default=SETTINGS["pop"])
@@ -532,5 +580,7 @@ if __name__ == "__main__":
             cmd_prepare(a.windows, s, force=a.force)
         elif a.cmd == "runnoml":
             cmd_runnoml(a.windows, a.seeds, s, force=a.force)
+        elif a.cmd == "checknoml":
+            cmd_checknoml(a.windows, s)
         else:
             cmd_run(a.windows, a.seeds, s, force=a.force)

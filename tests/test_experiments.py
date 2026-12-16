@@ -115,8 +115,21 @@ def test_noml_variant_and_analysis():
         assert row["n_pairs"] == 2                                       # only seeds with both results are paired
 
 
+def test_noml_check_and_bias():
+    assert abs(ex.bias_ratio(np.array([[10.0, 20]]), np.array([[True, True]]), np.array([[20.0, 20]])) - 0.75) < 1e-12
+    assert abs(ex.bias_ratio(np.array([[10.0, 99]]), np.array([[True, False]]), np.array([[20.0, 1]])) - 0.5) < 1e-12
+    pb, window, demand_h, demand_c = tiny()
+    window_base = window.copy()
+    window_base[sc.QCOLS] = window[sc.QCOLS].to_numpy() * 0.85
+    runs = [ex.run_noml(pb, window_base, PARAMS, seed, TINY, demand_h) for seed in range(2)]
+    out = ex.noml_check(pb, window_base, demand_h, runs)
+    assert set(out) >= {"bias_forecaster", "bias_weekday_baseline", "baseline_rules_expected_profit",
+                        "ga_no_ml_expected_profit", "baseline_rules_real_profit", "ga_no_ml_real_profit"}
+    assert out["ga_no_ml_expected_profit"] > 0 and out["baseline_rules_expected_profit"] > 0
+
+
 TESTS = [test_critical_ratio, test_random_search, test_hypervolume_helpers, test_run_methods_and_pairing,
-         test_baselines_and_analyse_end_to_end, test_noml_variant_and_analysis]
+         test_baselines_and_analyse_end_to_end, test_noml_variant_and_analysis, test_noml_check_and_bias]
 
 if __name__ == "__main__":
     for t in TESTS:
