@@ -92,8 +92,31 @@ def test_baselines_and_analyse_end_to_end():
         assert len(runs) == 3 and 0 in b
 
 
+def test_noml_variant_and_analysis():
+    pb, window, demand_h, demand_c = tiny()
+    window_base = window.copy()
+    window_base[sc.QCOLS] = window[sc.QCOLS].to_numpy() * 0.85           # stand-in for the weekday baseline
+    out = ex.run_noml(pb, window_base, PARAMS, 0, TINY, demand_h)
+    assert out["noml_obj"].shape == (TINY["pop"], 3) and out["noml_seconds"] >= 0
+    assert (pb.q == sc.window_cubes(window)[4]).all()                   # the original problem is untouched
+    with tempfile.TemporaryDirectory() as tmp:
+        out_dir = Path(tmp) / "exp"
+        base = ex.baseline_arrays(pb, sm.repair(op.level_plan(pb, 0.4), pb), demand_h)
+        ex.save_npz(out_dir / "w0_base.npz", base, TINY)
+        for seed in range(3):
+            ex.save_npz(out_dir / f"w0_s{seed}.npz", ex.run_methods(pb, window, PARAMS, seed, TINY, demand_h, demand_c), TINY)
+        # the no-ML file is added LATER and for only two seeds: nothing else needs rerunning
+        for seed in range(2):
+            ex.save_npz(out_dir / f"w0_s{seed}_noml.npz", ex.run_noml(pb, window_base, PARAMS, seed, TINY, demand_h), TINY)
+        df, tests, dom = ex.analyse(out_dir, Path(tmp) / "res", hv_samples=20_000)
+        assert ex.NOML in set(df["method"]) and (df["method"] == ex.NOML).sum() == 2
+        assert (df["method"] == "GA").sum() == 3
+        row = tests[(tests["rival"] == ex.NOML) & (tests["scope"] == "all windows")].iloc[0]
+        assert row["n_pairs"] == 2                                       # only seeds with both results are paired
+
+
 TESTS = [test_critical_ratio, test_random_search, test_hypervolume_helpers, test_run_methods_and_pairing,
-         test_baselines_and_analyse_end_to_end]
+         test_baselines_and_analyse_end_to_end, test_noml_variant_and_analysis]
 
 if __name__ == "__main__":
     for t in TESTS:

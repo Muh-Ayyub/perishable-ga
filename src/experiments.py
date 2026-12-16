@@ -13,14 +13,19 @@ Every method's final plans are re-scored on the SAME 500 unseen scenarios per wi
 really happened. One number per method and run = normalised hypervolume (bigger = better set of trade-offs).
 A Wilcoxon signed-rank test then asks whether the GA's hypervolume beats each rival consistently.
 
+A sixth method, "GA (no ML)", can be added afterwards WITHOUT rerunning anything: the same GA, but the demand
+ranges come from a simple same-weekday-history baseline instead of the gradient-boosting forecaster.
+
 Commands (run from the project root):
     python src/experiments.py prepare                       # trains the ML policy, scores the fixed plans (~2 min)
     python src/experiments.py run --windows 0 1 2 3         # the long part; resumable, safe to stop and restart
+    python src/experiments.py runnoml --windows 0 1 2 3     # optional extra method (skips finished runs)
     python src/experiments.py analyse                       # tables, tests and plots from whatever has finished
 
 To use several CPU cores, open one terminal per window and run e.g.  python src/experiments.py run --windows 2
 """
 import argparse
+import dataclasses
 import json
 import time
 from pathlib import Path
@@ -47,6 +52,7 @@ SIMPLE_LEVELS = {"q25": 0.25, "q50": 0.50, "q75": 0.75, "q90": 0.90}
 HELD_OUT_SEED = op.HELD_OUT_BASE + 5000      # + window index; training seeds are seed * 10_000 + generation
 CONV_SEED = op.HELD_OUT_BASE + 6000
 METHODS = ["GA", "Starting plans", "Random search", "Simple plans", "ML policy"]
+NOML = "GA (no ML)"
 
 
 # ----------------------------------------------------------------------------
@@ -216,6 +222,44 @@ def save_npz(path, arrays, settings):
 
 
 # ----------------------------------------------------------------------------
+# The "no ML" variant: same GA, demand ranges from a simple weekday baseline
+# ----------------------------------------------------------------------------
+def baseline_window_frame(window):
+    """The window table with the forecaster's quantiles replaced by same-weekday quantiles of the training days."""
+    df, masks = feature_table()
+    rows = df[df["date"].isin(window["date"].unique())]
+    w = window.sort_values(["store_id", "item_id", "date"]).reset_index(drop=True)
+    rows = rows[rows["store_id"].isin(w["store_id"].unique()) & rows["item_id"].isin(w["item_id"].unique())]
+    same = (rows[["store_id", "item_id"]].astype(str).reset_index(drop=True).equals(
+        w[["store_id", "item_id"]].astype(str)) and (rows["date"].values == w["date"].values).all())
+    if len(rows) != len(w) or not same:
+        raise ValueError("Baseline rows do not line up with the window rows.")
+    out = w.copy()
+    out[sc.QCOLS] = fc.baseline_weekday_quantiles(df[masks["train"]], rows)
+    return out
+
+
+def run_noml(pb, window_base, params, seed, s, demand_h):
+    """The same GA, but start plans, mutation levels and training scenarios all use the baseline's quantiles.
+
+    Constraints, prices, costs and the evaluation scenarios are unchanged, so only the demand model differs.
+    """
+    q_base = sc.window_cubes(window_base)[4]
+    pb_noml = dataclasses.replace(pb, q=q_base)
+
+    def scenario_fn(gen):
+        return sc.generate_scenarios(window_base, params, s["scenarios"], seed=seed * 10_000 + gen).demand
+
+    t0 = time.time()
+    pop, _, _ = op.optimise(pb_noml, scenario_fn, s["pop"], s["gens"], seed, verbose=False)
+    seconds = time.time() - t0
+    res = held_out_eval(pop, pb, demand_h)             # judged with the ORIGINAL problem and unseen scenarios
+    out = {f"noml_{k}": v for k, v in res.items()}
+    out["noml_seconds"] = seconds
+    return out
+
+
+# ----------------------------------------------------------------------------
 # Commands: prepare / run
 # ----------------------------------------------------------------------------
 def window_setup(window_index, settings):
@@ -259,11 +303,26 @@ def cmd_run(windows, seeds, settings, out_dir=OUT_DIR, force=False):
                   f"(GA {arrays['ga_seconds'] / 60:.1f} min, random search {arrays['rs_seconds'] / 60:.1f} min)", flush=True)
 
 
+def cmd_runnoml(windows, seeds, settings, out_dir=OUT_DIR, force=False):
+    for w in windows:
+        start, window, params, pb, demand_h, _ = window_setup(w, settings)
+        window_base = baseline_window_frame(window)
+        for seed in seeds:
+            path = out_dir / f"w{w}_s{seed}_noml.npz"
+            if path.exists() and not force:
+                print(f"window {w} seed {seed}: no-ML run done already, skipping")
+                continue
+            print(f"window {w} ({start.date()}) seed {seed}: GA without ML ...", flush=True)
+            arrays = run_noml(pb, window_base, params, seed, settings, demand_h)
+            save_npz(path, arrays, settings)
+            print(f"  finished in {arrays['noml_seconds'] / 60:.1f} min", flush=True)
+
+
 # ----------------------------------------------------------------------------
 # Analysis
 # ----------------------------------------------------------------------------
 def load_results(out_dir=OUT_DIR):
-    runs, base, run_settings, held = {}, {}, set(), set()
+    runs, base, extra, run_settings, held = {}, {}, {}, set(), set()
     for f in sorted(Path(out_dir).glob("w*_*.npz")):
         z = dict(np.load(f))
         cfg = json.loads(str(z.pop("settings")))
@@ -272,9 +331,18 @@ def load_results(out_dir=OUT_DIR):
         w = int(name.split("_")[0][1:])
         if name.endswith("_base"):
             base[w] = z
+            continue
+        run_settings.add(json.dumps(cfg, sort_keys=True))
+        seed = int(name.split("_s")[1].split("_")[0])
+        if name.endswith("_noml"):
+            extra[(w, seed)] = z
         else:
-            run_settings.add(json.dumps(cfg, sort_keys=True))
-            runs[(w, int(name.split("_s")[1]))] = z
+            runs[(w, seed)] = z
+    for key, z in extra.items():              # attach the optional no-ML results to their run
+        if key in runs:
+            runs[key].update(z)
+        else:
+            print(f"Note: no-ML result for window {key[0]} seed {key[1]} has no matching main run; ignored.")
     if len(run_settings) > 1 or len(held) > 1:
         print("WARNING: result files were produced with different settings (mixing them is not a fair comparison):",
               run_settings, "held-out sizes", held)
@@ -298,7 +366,8 @@ def hv_norm(F, lo, ref, n=200_000, seed=0):
 
 
 def method_arrays(runs, base, w, seed, method):
-    key = {"GA": "ga", "Starting plans": "start", "Random search": "rs", "Simple plans": "simple", "ML policy": "ml"}[method]
+    key = {"GA": "ga", "Starting plans": "start", "Random search": "rs", "Simple plans": "simple", "ML policy": "ml",
+           NOML: "noml"}[method]
     src = base[w] if method in ("Simple plans", "ML policy") else runs[(w, seed)]
     return src[f"{key}_obj"], src[f"{key}_real_profit"], src[f"{key}_real_waste"]
 
@@ -316,6 +385,7 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
         print("No finished runs found. Run:  python src/experiments.py run")
         return None
     windows = sorted({w for w, _ in runs})
+    methods = METHODS + ([NOML] if any("noml_obj" in z for z in runs.values()) else [])
     missing = [w for w in windows if w not in base]
     if missing:
         raise SystemExit(f"Missing fixed-plan results for windows {missing}; run the 'prepare' command.")
@@ -325,13 +395,15 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
         fronts = [base[w]["simple_obj"], base[w]["ml_obj"]]
         for (ww, s), z in runs.items():
             if ww == w:
-                fronts += [z["ga_obj"], z["start_obj"], z["rs_obj"]]
+                fronts += [z["ga_obj"], z["start_obj"], z["rs_obj"]] + ([z["noml_obj"]] if "noml_obj" in z else [])
         boxes[w] = reference_box(fronts)
 
     rows, dom_rows = [], []
     for (w, s) in sorted(runs):
         lo, ref = boxes[w]
-        for m in METHODS:
+        for m in methods:
+            if m == NOML and "noml_obj" not in runs[(w, s)]:
+                continue
             F, rp, rw = method_arrays(runs, base, w, s, m)
             nd = op.non_dominated_sort(F) == 0
             best = int(np.argmin(F[:, 0]))
@@ -343,13 +415,16 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
                              simple_dominated=dominated_share(base[w]["simple_obj"], ga),
                              ml_dominated=dominated_share(base[w]["ml_obj"], ga),
                              start_dominated=dominated_share(nd_front(runs[(w, s)]["start_obj"]), ga),
-                             rs_dominated=dominated_share(nd_front(runs[(w, s)]["rs_obj"]), ga)))
+                             rs_dominated=dominated_share(nd_front(runs[(w, s)]["rs_obj"]), ga),
+                             noml_dominated=(dominated_share(nd_front(runs[(w, s)]["noml_obj"]), ga)
+                                             if "noml_obj" in runs[(w, s)] else np.nan)))
     df = pd.DataFrame(rows)
     dom = pd.DataFrame(dom_rows)
 
     tests = []
-    for other in METHODS[1:]:
-        piv = df[df["method"].isin(["GA", other])].pivot_table(index=["window", "seed"], columns="method", values="hv")
+    for other in methods[1:]:
+        piv = (df[df["method"].isin(["GA", other])].pivot_table(index=["window", "seed"], columns="method", values="hv")
+               .dropna())
         scopes = [("all windows", piv)] + [(f"window {w}", piv.xs(w, level="window")) for w in windows]
         for label, p in scopes:
             d = (p["GA"] - p[other]).to_numpy()
@@ -370,7 +445,7 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
     summary = df.groupby("method").agg(
         hypervolume=("hv", "mean"), hv_sd=("hv", "std"), plans_on_front=("n_plans", "mean"),
         best_profit=("best_profit", "mean"), lowest_waste=("lowest_waste", "mean"),
-        real_profit_of_best=("real_profit_of_best", "mean")).reindex(METHODS)
+        real_profit_of_best=("real_profit_of_best", "mean")).reindex(methods)
     n_runs = len(runs)
     with pd.option_context("display.width", 200, "display.float_format", "{:,.3f}".format):
         print(f"\n{n_runs} finished runs over windows {windows}. Normalised hypervolume (bigger is better) and friends:")
@@ -378,14 +453,14 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
         print("\nWilcoxon signed-rank, one-sided: is the GA's hypervolume larger than the rival's?")
         print(tests.to_string(index=False))
         print("\nShare of the rival's plans that some GA plan dominates (mean over runs):")
-        print(dom[["simple_dominated", "ml_dominated", "start_dominated", "rs_dominated"]].mean().to_string())
+        print(dom[["simple_dominated", "ml_dominated", "start_dominated", "rs_dominated", "noml_dominated"]].mean().dropna().to_string())
         print(f"\nGA time per run: {np.mean([z['ga_seconds'] for z in runs.values()]) / 60:.1f} min; "
               f"random search: {np.mean([z['rs_seconds'] for z in runs.values()]) / 60:.1f} min")
 
     # ---- plots ----
     fig, ax = plt.subplots(figsize=(8, 4.5))
-    data = [df[df["method"] == m]["hv"].to_numpy() for m in METHODS]
-    ax.boxplot(data, tick_labels=METHODS, showmeans=True)
+    data = [df[df["method"] == m]["hv"].to_numpy() for m in methods]
+    ax.boxplot(data, tick_labels=methods, showmeans=True)
     ax.set_ylabel("normalised hypervolume (higher is better)")
     ax.set_title("Quality of each method's set of plans, all windows and seeds")
     plt.setp(ax.get_xticklabels(), rotation=15)
@@ -437,7 +512,7 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("prepare", "run"):
+    for name in ("prepare", "run", "runnoml"):
         p = sub.add_parser(name)
         p.add_argument("--windows", type=int, nargs="+", default=[0, 1, 2, 3])
         p.add_argument("--pop", type=int, default=SETTINGS["pop"])
@@ -445,7 +520,7 @@ if __name__ == "__main__":
         p.add_argument("--scenarios", type=int, default=SETTINGS["scenarios"])
         p.add_argument("--heldout", type=int, default=SETTINGS["heldout"])
         p.add_argument("--force", action="store_true")
-        if name == "run":
+        if name in ("run", "runnoml"):
             p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     sub.add_parser("analyse")
     a = parser.parse_args()
@@ -455,5 +530,7 @@ if __name__ == "__main__":
         s = dict(SETTINGS, pop=a.pop, gens=a.gens, scenarios=a.scenarios, heldout=a.heldout)
         if a.cmd == "prepare":
             cmd_prepare(a.windows, s, force=a.force)
+        elif a.cmd == "runnoml":
+            cmd_runnoml(a.windows, a.seeds, s, force=a.force)
         else:
             cmd_run(a.windows, a.seeds, s, force=a.force)
