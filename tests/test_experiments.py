@@ -115,6 +115,32 @@ def test_noml_variant_and_analysis():
         assert row["n_pairs"] == 2                                       # only seeds with both results are paired
 
 
+def test_pure_variant_and_analysis():
+    pb, window, demand_h, demand_c = tiny()
+    window_base = window.copy()
+    window_base[sc.QCOLS] = window[sc.QCOLS].to_numpy() * 0.85
+    out = ex.run_pure(pb, window_base, PARAMS, 0, TINY, demand_h)
+    assert out["pure_obj"].shape == (TINY["pop"], 3) and out["pure_seconds"] >= 0
+    assert (pb.q == sc.window_cubes(window)[4]).all()                   # original problem untouched (incl. bounds)
+    with tempfile.TemporaryDirectory() as tmp:
+        out_dir = Path(tmp) / "exp"
+        base = ex.baseline_arrays(pb, sm.repair(op.level_plan(pb, 0.4), pb), demand_h)
+        ex.save_npz(out_dir / "w0_base.npz", base, TINY)
+        for seed in range(2):
+            ex.save_npz(out_dir / f"w0_s{seed}.npz", ex.run_methods(pb, window, PARAMS, seed, TINY, demand_h, demand_c), TINY)
+            ex.save_npz(out_dir / f"w0_s{seed}_noml.npz", ex.run_noml(pb, window_base, PARAMS, seed, TINY, demand_h), TINY)
+            ex.save_npz(out_dir / f"w0_s{seed}_pure.npz", ex.run_pure(pb, window_base, PARAMS, seed, TINY, demand_h), TINY)
+            ex.save_npz(out_dir / f"w0_s{seed}_sa.npz", ex.run_sa(pb, window, PARAMS, seed, TINY, demand_h), TINY)
+            ex.save_npz(out_dir / f"w0_s{seed}_sa2.npz", ex.run_sa(pb, window, PARAMS, seed, TINY, demand_h, improved=True), TINY)
+        runs, _ = ex.load_results(out_dir)
+        assert all("noml_obj" in z and "pure_obj" in z and "sa_obj" in z and "sa2_obj" in z for z in runs.values())   # extras attach
+        df, tests, dom = ex.analyse(out_dir, Path(tmp) / "res", hv_samples=20_000)
+        assert ex.PURE in set(df["method"]) and ex.NOML in set(df["method"])
+        assert ((tests["rival"] == ex.PURE) & (tests["scope"] == "all windows")).any()
+        assert "pure_dominated" in dom.columns and ex.SA in set(df["method"]) and "sa_dominated" in dom.columns
+        assert ex.SA2 in set(df["method"]) and "sa2_dominated" in dom.columns
+
+
 def test_noml_check_and_bias():
     assert abs(ex.bias_ratio(np.array([[10.0, 20]]), np.array([[True, True]]), np.array([[20.0, 20]])) - 0.75) < 1e-12
     assert abs(ex.bias_ratio(np.array([[10.0, 99]]), np.array([[True, False]]), np.array([[20.0, 1]])) - 0.5) < 1e-12
@@ -129,7 +155,7 @@ def test_noml_check_and_bias():
 
 
 TESTS = [test_critical_ratio, test_random_search, test_hypervolume_helpers, test_run_methods_and_pairing,
-         test_baselines_and_analyse_end_to_end, test_noml_variant_and_analysis, test_noml_check_and_bias]
+         test_baselines_and_analyse_end_to_end, test_noml_variant_and_analysis, test_pure_variant_and_analysis, test_noml_check_and_bias]
 
 if __name__ == "__main__":
     for t in TESTS:

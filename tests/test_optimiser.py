@@ -157,6 +157,70 @@ def test_transfer_keeps_total_before_repair():
     assert all(ok)
 
 
+def test_pure_population_and_run():
+    pb, mu = small_problem()
+    ns, ni, nd = pb.shape
+    pop = op.random_population(pb, 30, np.random.default_rng(0))
+    assert pop.shape == (30,) + pb.shape and (pop >= 0).all() and (pop <= pb.upper[None]).all()
+    assert all((x == 0).all() for x in sm.violations(pop, pb).values())
+    # random means random: plans differ from each other and from any quantile plan
+    assert len({p.tobytes() for p in pop}) == 30
+    assert not any((p == op.level_plan(pb, l)).all() for p in pop for l in op.LEVEL_GRID)
+
+    def scen(gen):
+        return np.random.default_rng(100 + gen).poisson(np.broadcast_to(mu, (ns, ni, nd)),
+                                                         size=(30, ns, ni, nd)).astype(np.int64)
+
+    out, F, hist = op.optimise(pb, scen, pop_size=20, generations=12, seed=1, verbose=False, pure=True)
+    assert out.shape == (20,) + pb.shape and all((x == 0).all() for x in sm.violations(out, pb).values())
+    assert -F[:, 0].min() > hist["best_profit"].iloc[0] - 1e-9          # it improves (or at least never loses) profit
+    assert hist["best_profit"].iloc[-1] >= hist["best_profit"].iloc[0]
+
+
+def test_simulated_annealing():
+    pb, mu = small_problem()
+    ns, ni, nd = pb.shape
+
+    def scen(gen):
+        return np.random.default_rng(300 + gen).poisson(np.broadcast_to(mu, (ns, ni, nd)),
+                                                         size=(30, ns, ni, nd)).astype(np.int64)
+
+    plans, F = op.simulated_annealing(pb, scen, n_chains=20, steps=30, seed=2)
+    assert plans.shape == (20,) + pb.shape and F.shape == (20, 3)
+    assert all((x == 0).all() for x in sm.violations(plans, pb).values())
+    start = op.initial_population(pb, 20, np.random.default_rng(2))
+    assert (plans != start).any()                                     # the chains moved
+    held = np.random.default_rng(5).poisson(np.broadcast_to(mu, (ns, ni, nd)), size=(300, ns, ni, nd)).astype(np.int64)
+    f_end = sm.objectives(sm.simulate(plans, held, pb), pb.econ.cvar_alpha)
+    f_start = sm.objectives(sm.simulate(start, held, pb), pb.econ.cvar_alpha)
+    assert (-f_end[:, 0]).max() >= (-f_start[:, 0]).max() * 0.97       # never much worse than where it began
+    plans2, _ = op.simulated_annealing(pb, scen, n_chains=20, steps=30, seed=2)
+    assert (plans2 == plans).all()                                    # same seed, same result
+
+
+def test_simulated_annealing_improved():
+    pb, mu = small_problem()
+    ns, ni, nd = pb.shape
+
+    def scen(gen):
+        return np.random.default_rng(300 + gen).poisson(np.broadcast_to(mu, (ns, ni, nd)),
+                                                         size=(30, ns, ni, nd)).astype(np.int64)
+
+    kw = dict(n_chains=20, steps=30, seed=2, t_start=0.005, t_end=0.0001, keep_best=True)
+    plans, F = op.simulated_annealing(pb, scen, **kw)
+    assert 1 <= len(plans) <= 20 and F.shape == (len(plans), 3)
+    assert all((x == 0).all() for x in sm.violations(plans, pb).values())
+    # the archive never loses the best plan it has seen: its best profit is at least that of the starting plans
+    F0 = sm.objectives(sm.simulate(op.initial_population(pb, 20, np.random.default_rng(2)), scen(0), pb),
+                       pb.econ.cvar_alpha)
+    assert (-F[:, 0]).max() >= (-F0[:, 0]).max() - 1e-9
+    assert (op.non_dominated_sort(F) == 0).any()
+    plain, _ = op.simulated_annealing(pb, scen, n_chains=20, steps=30, seed=2)
+    assert plain.shape[0] == 20                                              # the original version is unchanged
+    plans2, _ = op.simulated_annealing(pb, scen, **kw)
+    assert (plans2 == plans).all()
+
+
 def test_end_to_end_small_beats_simple_plans():
     pb, mu = small_problem()
     ns, ni, nd = pb.shape
@@ -182,7 +246,7 @@ def test_end_to_end_small_beats_simple_plans():
 TESTS = [test_non_dominated_sort, test_crowding_distance, test_select_survivors_and_tournament,
          test_nsga2_on_toy_problem, test_hypervolume, test_level_plan_and_initial_population,
          test_children_are_legal_and_mixed, test_relevel_mutation_jumps_to_quantile_plans,
-         test_transfer_keeps_total_before_repair,
+         test_transfer_keeps_total_before_repair, test_pure_population_and_run, test_simulated_annealing, test_simulated_annealing_improved,
          test_end_to_end_small_beats_simple_plans]
 
 if __name__ == "__main__":

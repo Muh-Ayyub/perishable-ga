@@ -175,23 +175,30 @@ def initial_population(pb, pop_size, rng):
     return sm.repair(np.stack(plans), pb)
 
 
+def random_population(pb, pop_size, rng):
+    """Plans with NO forecast information: every gene is a random whole number of cases.
+
+    The range of a gene is set from the capacity limits only (twice the depot supply shared out equally between
+    the stores), never from a demand forecast. Repair then makes each plan obey the limits.
+    """
+    ns, ni, nd = pb.shape
+    hi = np.maximum(1, np.rint(2.0 * pb.depot_cap / ns)).astype(np.int64)            # (ni,)
+    plans = rng.integers(0, hi[None, None, :, None] + 1, size=(pop_size, ns, ni, nd))
+    return sm.repair(plans, pb)
+
+
 LEVEL_GRID = np.linspace(0.25, 0.90, 14)          # order levels the forecast-guided mutation can jump to
 
 
-def make_children_fn(pb, p_cross=0.9, p_gene=0.0005, p_series=0.005, n_transfers=3, p_relevel_row=0.006,
-                     p_relevel_item=0.02):
+def make_mutator(pb, p_gene=0.0005, p_series=0.005, n_transfers=3, p_relevel_row=0.006, p_relevel_item=0.02):
+    """Returns mutate(child, rng): the four small-change moves followed by repair. Used by the GA and by annealing."""
     ns, ni, nd = pb.shape
     grid = np.stack([level_plan(pb, l) for l in LEVEL_GRID])          # (G, ns, ni, nd)
     G = len(LEVEL_GRID)
     si, ii = np.arange(ns)[None, :, None], np.arange(ni)[None, None, :]
 
-    def make(pop, ranks, crowd, rng):
-        n = len(pop)
-        a = pop[tournament(ranks, crowd, n, rng)]
-        b = pop[tournament(ranks, crowd, n, rng)]
-        # crossover: each store-item row (its 14 daily orders) comes whole from one parent
-        take_b = (rng.random((n, ns, ni, 1)) < 0.5) & (rng.random((n, 1, 1, 1)) < p_cross)
-        child = np.where(take_b, b, a).astype(np.int64)
+    def mutate(child, rng):
+        n = len(child)
         # mutation 1: nudge single genes by +-1 or +-2 cases
         hit = rng.random(child.shape) < p_gene
         step = rng.choice([-2, -1, 1, 2], p=[0.15, 0.35, 0.35, 0.15], size=child.shape)
@@ -220,14 +227,35 @@ def make_children_fn(pb, p_cross=0.9, p_gene=0.0005, p_series=0.005, n_transfers
             child[rows, s2, i_idx, t_idx] += amt
         return sm.repair(child, pb)
 
+    return mutate
+
+
+def make_children_fn(pb, p_cross=0.9, p_gene=0.0005, p_series=0.005, n_transfers=3, p_relevel_row=0.006,
+                     p_relevel_item=0.02):
+    ns, ni, nd = pb.shape
+    mutate = make_mutator(pb, p_gene, p_series, n_transfers, p_relevel_row, p_relevel_item)
+
+    def make(pop, ranks, crowd, rng):
+        n = len(pop)
+        a = pop[tournament(ranks, crowd, n, rng)]
+        b = pop[tournament(ranks, crowd, n, rng)]
+        # crossover: each store-item row (its 14 daily orders) comes whole from one parent
+        take_b = (rng.random((n, ns, ni, 1)) < 0.5) & (rng.random((n, 1, 1, 1)) < p_cross)
+        child = np.where(take_b, b, a).astype(np.int64)
+        return mutate(child, rng)
+
     return make
 
 
 # ----------------------------------------------------------------------------
 # Running the optimiser on one window
 # ----------------------------------------------------------------------------
-def optimise(pb, scenario_fn, pop_size=100, generations=150, seed=0, verbose=True, on_generation=None):
+def optimise(pb, scenario_fn, pop_size=100, generations=150, seed=0, verbose=True, on_generation=None, pure=False):
     """scenario_fn(gen) -> demand (N, ns, ni, nd): the fresh scenario batch for that generation.
+
+    pure=True: a plain evolutionary algorithm with no forecast help. The population starts from random plans and
+    the forecast-guided re-level mutation is switched off. Generic mutations are used more often, because random
+    plans are far from good ones (these rates were fixed in advance, not tuned on the test windows).
 
     on_generation(gen, pop, F), if given, is called after every generation (used to track convergence).
     """
@@ -250,9 +278,63 @@ def optimise(pb, scenario_fn, pop_size=100, generations=150, seed=0, verbose=Tru
             print(f"  gen {gen:>4}: front {len(front):>3} plans | best profit {-front[:, 0].min():>10,.0f} | "
                   f"lowest waste {front[:, 1].min():>8,.0f} | {time.time() - t0:5.0f}s")
 
-    pop = initial_population(pb, pop_size, rng)
-    pop, F = nsga2(pop, evaluate, make_children_fn(pb), generations, rng, callback)
+    if pure:
+        pop = random_population(pb, pop_size, rng)
+        children = make_children_fn(pb, p_gene=0.01, p_series=0.02, n_transfers=10, p_relevel_row=0.0,
+                                    p_relevel_item=0.0)
+    else:
+        pop = initial_population(pb, pop_size, rng)
+        children = make_children_fn(pb)
+    pop, F = nsga2(pop, evaluate, children, generations, rng, callback)
     return pop, F, pd.DataFrame(history)
+
+
+def simulated_annealing(pb, scenario_fn, n_chains=60, steps=100, seed=0, t_start=0.02, t_end=0.0005,
+                        keep_best=False):
+    """Parallel simulated annealing for the three goals, matched to the GA's budget and moves.
+
+    * n_chains plans start from the SAME starting plans as the GA (same seed). Each chain has its own random
+      weights over the three (rescaled) objectives, so together the chains spread over the trade-off.
+    * each step: make a small change with the GA's mutation moves (no crossover, no population); score current
+      and candidate on the same fresh scenarios; accept if the weighted score improves, or with probability
+      exp(-worse / T) if it does not. T falls from t_start to t_end (fixed in advance, not tuned).
+    * evaluations per step = 2 x n_chains, exactly as in one GA generation.
+    keep_best=True (the improved version): also keep an archive of the best plans met along the way, as the GA
+    does through elitism, and return that archive instead of wherever the chains happen to end. The archive is
+    non-dominated and capped at n_chains plans (trimmed by crowding distance). Its scores come from the batch each
+    plan was last scored on, so they are noisy; the final judgement still uses unseen scenarios.
+    Returns the plans and their objectives.
+    """
+    rng = np.random.default_rng(seed)
+    cur = initial_population(pb, n_chains, rng)
+
+    def score(plans, demand):
+        return sm.objectives(sm.simulate(plans, demand, pb), pb.econ.cvar_alpha)
+
+    F0 = score(cur, scenario_fn(0))
+    lo, span = F0.min(axis=0), np.maximum(F0.max(axis=0) - F0.min(axis=0), 1e-9)
+    weights = rng.dirichlet(np.ones(3), n_chains)                       # one weighting per chain
+    mutate = make_mutator(pb)
+    scal = lambda F: ((F - lo) / span * weights).sum(axis=1)
+    F = F0
+    arch, arch_F = cur.copy(), F0.copy()
+    for t in range(steps):
+        temp = t_start * (t_end / t_start) ** (t / max(steps - 1, 1))
+        cand = mutate(cur.copy(), rng)
+        both = score(np.concatenate([cur, cand]), scenario_fn(t + 1))   # same scenarios for both
+        Fc, Fn = both[:n_chains], both[n_chains:]
+        delta = scal(Fn) - scal(Fc)
+        accept = (delta <= 0) | (rng.random(n_chains) < np.exp(-np.maximum(delta, 0) / temp))
+        cur = np.where(accept[:, None, None, None], cand, cur)
+        F = np.where(accept[:, None], Fn, Fc)
+        if keep_best and accept.any():                    # only plans that just changed are new to the archive
+            pool = np.concatenate([arch, cand[accept]])
+            pool_F = np.concatenate([arch_F, Fn[accept]])
+            keep = select_survivors(pool_F, n_chains)
+            arch, arch_F = pool[keep], pool_F[keep]
+    if keep_best:
+        return arch, arch_F
+    return cur, F
 
 
 def pareto_subset(F):

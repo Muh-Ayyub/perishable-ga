@@ -20,6 +20,9 @@ Commands (run from the project root):
     python src/experiments.py prepare                       # trains the ML policy, scores the fixed plans (~2 min)
     python src/experiments.py run --windows 0 1 2 3         # the long part; resumable, safe to stop and restart
     python src/experiments.py runnoml --windows 0 1 2 3     # optional extra method (skips finished runs)
+    python src/experiments.py runpure --windows 0 1 2 3 --seeds 0 1   # plain EA, no forecast help (optional)
+    python src/experiments.py runsa --windows 0 1 2 3 --seeds 0 1     # simulated annealing rival (optional)
+    python src/experiments.py runsa2 --windows 0 1 2 3 --seeds 0 1    # improved annealing (made after seeing runsa)
     python src/experiments.py checknoml                     # sanity check of the no-ML variant (about 1 minute)
     python src/experiments.py analyse                       # tables, tests and plots from whatever has finished
 
@@ -54,6 +57,9 @@ HELD_OUT_SEED = op.HELD_OUT_BASE + 5000      # + window index; training seeds ar
 CONV_SEED = op.HELD_OUT_BASE + 6000
 METHODS = ["GA", "Starting plans", "Random search", "Simple plans", "ML policy"]
 NOML = "GA (no ML)"
+PURE = "EA (no forecast)"
+SA = "Simulated annealing"
+SA2 = "Simulated annealing (improved)"
 
 
 # ----------------------------------------------------------------------------
@@ -260,6 +266,55 @@ def run_noml(pb, window_base, params, seed, s, demand_h):
     return out
 
 
+def run_pure(pb, window_base, params, seed, s, demand_h):
+    """A plain EA with no forecast help anywhere.
+
+    * start plans: random whole numbers of cases (limits only), no quantile plans;
+    * mutation: generic moves only (nudge, rescale a row, move cases between stores), no re-level;
+    * scoring scenarios: built from the same-weekday history (the baseline quantiles), not the forecaster;
+    * gene upper bounds come from the baseline's q95 too. The truck, depot and budget limits are the same
+      constraints every method faces. The final plans are judged on the same unseen scenarios as all methods.
+    """
+    q_base = sc.window_cubes(window_base)[4]
+    upper = np.maximum(1, np.ceil(pb.econ.upper_factor * q_base[..., -1] / pb.econ.case_pack)).astype(int)
+    pb_pure = dataclasses.replace(pb, q=q_base, upper=upper)
+
+    def scenario_fn(gen):
+        return sc.generate_scenarios(window_base, params, s["scenarios"], seed=seed * 10_000 + gen).demand
+
+    t0 = time.time()
+    pop, _, _ = op.optimise(pb_pure, scenario_fn, s["pop"], s["gens"], seed, verbose=False, pure=True)
+    seconds = time.time() - t0
+    res = held_out_eval(pop, pb, demand_h)
+    out = {f"pure_{k}": v for k, v in res.items()}
+    out["pure_seconds"] = seconds
+    return out
+
+
+def run_sa(pb, window, params, seed, s, demand_h, improved=False):
+    """Parallel simulated annealing: same starts, moves, scenarios and evaluation budget as one GA run.
+
+    improved=True is the second version, made after seeing that the first one ended below its own starting plans:
+    a best-so-far archive is kept and returned, and the temperature is 4 times lower (0.005 down to 0.0001).
+    These two changes were made once and not tuned further.
+    """
+    tag = "sa2" if improved else "sa"
+    def scenario_fn(gen):
+        return sc.generate_scenarios(window, params, s["scenarios"], seed=seed * 10_000 + gen).demand
+
+    t0 = time.time()
+    if improved:
+        plans, _ = op.simulated_annealing(pb, scenario_fn, s["pop"], s["gens"], seed, t_start=0.005, t_end=0.0001,
+                                          keep_best=True)
+    else:
+        plans, _ = op.simulated_annealing(pb, scenario_fn, s["pop"], s["gens"], seed)
+    seconds = time.time() - t0
+    res = held_out_eval(plans, pb, demand_h)
+    out = {f"{tag}_{k}": v for k, v in res.items()}
+    out[f"{tag}_seconds"] = seconds
+    return out
+
+
 # ----------------------------------------------------------------------------
 # Commands: prepare / run
 # ----------------------------------------------------------------------------
@@ -324,6 +379,37 @@ def bias_ratio(actual, available, q50):
     return float(actual[available].sum() / max(q50[available].sum(), 1e-9))
 
 
+def cmd_runpure(windows, seeds, settings, out_dir=OUT_DIR, force=False):
+    for w in windows:
+        start, window, params, pb, demand_h, _ = window_setup(w, settings)
+        window_base = baseline_window_frame(window)
+        for seed in seeds:
+            path = out_dir / f"w{w}_s{seed}_pure.npz"
+            if path.exists() and not force:
+                print(f"window {w} seed {seed}: pure EA done already, skipping")
+                continue
+            print(f"window {w} ({start.date()}) seed {seed}: running the EA without any forecast ...", flush=True)
+            arrays = run_pure(pb, window_base, params, seed, settings, demand_h)
+            save_npz(path, arrays, settings)
+            print(f"  finished in {arrays['pure_seconds'] / 60:.1f} min", flush=True)
+
+
+def cmd_runsa(windows, seeds, settings, out_dir=OUT_DIR, force=False, improved=False):
+    tag = "sa2" if improved else "sa"
+    for w in windows:
+        start, window, params, pb, demand_h, _ = window_setup(w, settings)
+        for seed in seeds:
+            path = out_dir / f"w{w}_s{seed}_{tag}.npz"
+            if path.exists() and not force:
+                print(f"window {w} seed {seed}: annealing done already, skipping")
+                continue
+            print(f"window {w} ({start.date()}) seed {seed}: running simulated annealing"
+                  f"{' (improved)' if improved else ''} ...", flush=True)
+            arrays = run_sa(pb, window, params, seed, settings, demand_h, improved=improved)
+            save_npz(path, arrays, settings)
+            print(f"  finished in {arrays[tag + '_seconds'] / 60:.1f} min", flush=True)
+
+
 def noml_check(pb, window_base, demand_h, noml_runs):
     """Is the no-ML GA doing its job? Compare it with the plain order rules from the SAME weekday baseline.
 
@@ -370,7 +456,7 @@ def cmd_checknoml(windows, settings, out_dir=OUT_DIR):
 # Analysis
 # ----------------------------------------------------------------------------
 def load_results(out_dir=OUT_DIR):
-    runs, base, extra, run_settings, held = {}, {}, {}, set(), set()
+    runs, base, extra, run_settings, held = {}, {}, [], set(), set()
     for f in sorted(Path(out_dir).glob("w*_*.npz")):
         z = dict(np.load(f))
         cfg = json.loads(str(z.pop("settings")))
@@ -382,15 +468,15 @@ def load_results(out_dir=OUT_DIR):
             continue
         run_settings.add(json.dumps(cfg, sort_keys=True))
         seed = int(name.split("_s")[1].split("_")[0])
-        if name.endswith("_noml"):
-            extra[(w, seed)] = z
+        if name.endswith("_noml") or name.endswith("_pure") or name.endswith("_sa") or name.endswith("_sa2"):
+            extra.append(((w, seed), z))
         else:
             runs[(w, seed)] = z
-    for key, z in extra.items():              # attach the optional no-ML results to their run
+    for key, z in extra:                      # attach the optional no-ML / no-forecast results to their run
         if key in runs:
             runs[key].update(z)
         else:
-            print(f"Note: no-ML result for window {key[0]} seed {key[1]} has no matching main run; ignored.")
+            print(f"Note: an extra result for window {key[0]} seed {key[1]} has no matching main run; ignored.")
     if len(run_settings) > 1 or len(held) > 1:
         print("WARNING: result files were produced with different settings (mixing them is not a fair comparison):",
               run_settings, "held-out sizes", held)
@@ -415,7 +501,7 @@ def hv_norm(F, lo, ref, n=200_000, seed=0):
 
 def method_arrays(runs, base, w, seed, method):
     key = {"GA": "ga", "Starting plans": "start", "Random search": "rs", "Simple plans": "simple", "ML policy": "ml",
-           NOML: "noml"}[method]
+           NOML: "noml", PURE: "pure", SA: "sa", SA2: "sa2"}[method]
     src = base[w] if method in ("Simple plans", "ML policy") else runs[(w, seed)]
     return src[f"{key}_obj"], src[f"{key}_real_profit"], src[f"{key}_real_waste"]
 
@@ -433,7 +519,10 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
         print("No finished runs found. Run:  python src/experiments.py run")
         return None
     windows = sorted({w for w, _ in runs})
-    methods = METHODS + ([NOML] if any("noml_obj" in z for z in runs.values()) else [])
+    methods = (METHODS + ([NOML] if any("noml_obj" in z for z in runs.values()) else [])
+               + ([PURE] if any("pure_obj" in z for z in runs.values()) else [])
+               + ([SA] if any("sa_obj" in z for z in runs.values()) else [])
+               + ([SA2] if any("sa2_obj" in z for z in runs.values()) else []))
     missing = [w for w in windows if w not in base]
     if missing:
         raise SystemExit(f"Missing fixed-plan results for windows {missing}; run the 'prepare' command.")
@@ -443,7 +532,10 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
         fronts = [base[w]["simple_obj"], base[w]["ml_obj"]]
         for (ww, s), z in runs.items():
             if ww == w:
-                fronts += [z["ga_obj"], z["start_obj"], z["rs_obj"]] + ([z["noml_obj"]] if "noml_obj" in z else [])
+                fronts += [z["ga_obj"], z["start_obj"], z["rs_obj"]] + ([z["noml_obj"]] if "noml_obj" in z else []) \
+                          + ([z["pure_obj"]] if "pure_obj" in z else []) \
+                          + ([z["sa_obj"]] if "sa_obj" in z else []) \
+                          + ([z["sa2_obj"]] if "sa2_obj" in z else [])
         boxes[w] = reference_box(fronts)
 
     rows, dom_rows = [], []
@@ -451,6 +543,12 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
         lo, ref = boxes[w]
         for m in methods:
             if m == NOML and "noml_obj" not in runs[(w, s)]:
+                continue
+            if m == PURE and "pure_obj" not in runs[(w, s)]:
+                continue
+            if m == SA and "sa_obj" not in runs[(w, s)]:
+                continue
+            if m == SA2 and "sa2_obj" not in runs[(w, s)]:
                 continue
             F, rp, rw = method_arrays(runs, base, w, s, m)
             nd = op.non_dominated_sort(F) == 0
@@ -465,7 +563,13 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
                              start_dominated=dominated_share(nd_front(runs[(w, s)]["start_obj"]), ga),
                              rs_dominated=dominated_share(nd_front(runs[(w, s)]["rs_obj"]), ga),
                              noml_dominated=(dominated_share(nd_front(runs[(w, s)]["noml_obj"]), ga)
-                                             if "noml_obj" in runs[(w, s)] else np.nan)))
+                                             if "noml_obj" in runs[(w, s)] else np.nan),
+                             pure_dominated=(dominated_share(nd_front(runs[(w, s)]["pure_obj"]), ga)
+                                             if "pure_obj" in runs[(w, s)] else np.nan),
+                             sa_dominated=(dominated_share(nd_front(runs[(w, s)]["sa_obj"]), ga)
+                                           if "sa_obj" in runs[(w, s)] else np.nan),
+                             sa2_dominated=(dominated_share(nd_front(runs[(w, s)]["sa2_obj"]), ga)
+                                            if "sa2_obj" in runs[(w, s)] else np.nan)))
     df = pd.DataFrame(rows)
     dom = pd.DataFrame(dom_rows)
 
@@ -501,7 +605,8 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
         print("\nWilcoxon signed-rank, one-sided: is the GA's hypervolume larger than the rival's?")
         print(tests.to_string(index=False))
         print("\nShare of the rival's plans that some GA plan dominates (mean over runs):")
-        print(dom[["simple_dominated", "ml_dominated", "start_dominated", "rs_dominated", "noml_dominated"]].mean().dropna().to_string())
+        print(dom[["simple_dominated", "ml_dominated", "start_dominated", "rs_dominated", "noml_dominated",
+                  "pure_dominated", "sa_dominated", "sa2_dominated"]].mean().dropna().to_string())
         print(f"\nGA time per run: {np.mean([z['ga_seconds'] for z in runs.values()]) / 60:.1f} min; "
               f"random search: {np.mean([z['rs_seconds'] for z in runs.values()]) / 60:.1f} min")
 
@@ -560,7 +665,7 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("prepare", "run", "runnoml", "checknoml"):
+    for name in ("prepare", "run", "runnoml", "runpure", "runsa", "runsa2", "checknoml"):
         p = sub.add_parser(name)
         p.add_argument("--windows", type=int, nargs="+", default=[0, 1, 2, 3])
         p.add_argument("--pop", type=int, default=SETTINGS["pop"])
@@ -568,8 +673,9 @@ if __name__ == "__main__":
         p.add_argument("--scenarios", type=int, default=SETTINGS["scenarios"])
         p.add_argument("--heldout", type=int, default=SETTINGS["heldout"])
         p.add_argument("--force", action="store_true")
-        if name in ("run", "runnoml"):
-            p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
+        if name in ("run", "runnoml", "runpure", "runsa", "runsa2"):
+            p.add_argument("--seeds", type=int, nargs="+",
+                           default=[0, 1] if name in ("runpure", "runsa", "runsa2") else [0, 1, 2, 3, 4])
     sub.add_parser("analyse")
     a = parser.parse_args()
     if a.cmd == "analyse":
@@ -580,6 +686,12 @@ if __name__ == "__main__":
             cmd_prepare(a.windows, s, force=a.force)
         elif a.cmd == "runnoml":
             cmd_runnoml(a.windows, a.seeds, s, force=a.force)
+        elif a.cmd == "runpure":
+            cmd_runpure(a.windows, a.seeds, s, force=a.force)
+        elif a.cmd == "runsa":
+            cmd_runsa(a.windows, a.seeds, s, force=a.force)
+        elif a.cmd == "runsa2":
+            cmd_runsa(a.windows, a.seeds, s, force=a.force, improved=True)
         elif a.cmd == "checknoml":
             cmd_checknoml(a.windows, s)
         else:
