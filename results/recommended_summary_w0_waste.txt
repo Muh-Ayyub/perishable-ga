@@ -1,0 +1,14 @@
+Recommended plan for the 14 days starting 2016-03-28 (window 0), preference: waste
+The optimiser found 58 non-dominated plans; this is row 1 of the front file.
+It orders 8,687 cases (52,122 units) across 5,600 store-item-day cells.
+
+Judged on unseen scenarios (and replayed on what really happened):
+                                    exp. profit  waste cost  worst-10% profit  fill rate  real profit  real waste
+recommended plan                          8,078         786             6,022      59.3%        6,632       2,045
+order the median forecast (q50)          22,179       2,721            19,692      79.8%       19,400       4,429
+order the 75% forecast (q75)             22,369       5,080            18,237      84.9%       20,204       6,463
+
+Constraints (all satisfied):
+  purchase spend is 58% of the budget
+  busiest store-day uses 84% of truck capacity
+  busiest item-day uses 100% of depot supply
