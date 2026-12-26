@@ -9,6 +9,7 @@ plans for one 14-day window and writes the plan you prefer as a readable table:
     python src/pipeline.py --window 2 --preference risk     # upgrade | balanced | profit | waste | risk
     python src/pipeline.py --gens 30 --pop 40               # quick demo for the viva (about 2 minutes)
     python src/pipeline.py --force                          # redo every stage from the raw data
+    python src/pipeline.py --preference profit              # same settings: reuses the saved search, takes seconds
 
 Raw M5 files must be in data/raw (calendar.csv, sell_prices.csv, sales_train_evaluation.csv).
 
@@ -112,18 +113,22 @@ def plan_table(plan, pb):
     })
 
 
-def recommend_from(pb, window, params, preference="upgrade", pop_size=100, generations=150, n_scenarios=40,
-                   held_out=1000, seed=0, verbose=True):
-    """Optimise one window, pick a plan by preference, and return everything needed to present it."""
+def search_front(pb, window, params, pop_size=100, generations=150, n_scenarios=40, held_out=1000, seed=0,
+                 verbose=True):
+    """Run the optimiser and return the non-dominated plans, re-scored on unseen scenarios: (plans, front)."""
     def scenario_fn(gen):
         return sc.generate_scenarios(window, params, n_scenarios, seed=seed * 10_000 + gen).demand
 
     pop, _, _ = op.optimise(pb, scenario_fn, pop_size, generations, seed, verbose=verbose)
     demand_h = sc.generate_scenarios(window, params, held_out, seed=HELD_OUT_SEED).demand
-    res = sm.simulate(pop, demand_h, pb)
-    obj = sm.objectives(res, pb.econ.cvar_alpha)
+    obj = sm.objectives(sm.simulate(pop, demand_h, pb), pb.econ.cvar_alpha)
     keep = op.pareto_subset(obj)
-    front, plans = obj[keep], pop[keep]
+    return pop[keep], obj[keep]
+
+
+def present_plan(pb, window, params, plans, front, preference="upgrade", held_out=1000):
+    """Pick a plan from the front by preference and compare it with simple rules. Cheap: no optimisation."""
+    demand_h = sc.generate_scenarios(window, params, held_out, seed=HELD_OUT_SEED).demand
     q50_plan = sm.repair(op.level_plan(pb, 0.50), pb)
     q50_obj = sm.objectives(sm.simulate(q50_plan[None], demand_h, pb), pb.econ.cvar_alpha)[0]
     pick = choose_plan(front, preference, reference=q50_obj)
@@ -154,6 +159,13 @@ def recommend_from(pb, window, params, preference="upgrade", pop_size=100, gener
                 n_front=len(front), cases=int(plan.sum()), cells=ns * ni * nd)
 
 
+def recommend_from(pb, window, params, preference="upgrade", pop_size=100, generations=150, n_scenarios=40,
+                   held_out=1000, seed=0, verbose=True):
+    """Optimise one window, pick a plan by preference, and return everything needed to present it."""
+    plans, front = search_front(pb, window, params, pop_size, generations, n_scenarios, held_out, seed, verbose)
+    return present_plan(pb, window, params, plans, front, preference, held_out)
+
+
 def summary_text(out, window_index, start, preference, pb):
     c = out["compare"]
     lines = [f"Recommended plan for the 14 days starting {pd.Timestamp(start).date()} (window {window_index}), "
@@ -178,7 +190,7 @@ def summary_text(out, window_index, start, preference, pb):
 
 
 def main(window_index=0, preference="upgrade", pop_size=100, generations=150, n_scenarios=40, held_out=1000,
-         seed=0, force=False, root="."):
+         seed=0, force=False, root=".", fresh=False):
     run_stages(root, force)
     data = pd.read_csv(fc.DATA_PATH, parse_dates=["date"])
     forecasts = pd.read_csv(fc.FORECAST_PATH, parse_dates=["date"])
@@ -189,10 +201,19 @@ def main(window_index=0, preference="upgrade", pop_size=100, generations=150, n_
     start, window = windows[window_index]
     pb = sm.build_problem(window, data)
     print(f"\n=== optimising window {window_index} ({pd.Timestamp(start).date()}): {np.prod(pb.shape)} order quantities ===")
-    out = recommend_from(pb, window, params, preference, pop_size, generations, n_scenarios, held_out, seed)
-
     results = Path("results")
     results.mkdir(exist_ok=True)
+    cache = results / f"front_cache_w{window_index}_p{pop_size}_g{generations}_n{n_scenarios}_h{held_out}_s{seed}.npz"
+    if cache.exists() and not fresh:
+        z = np.load(cache)
+        plans, front = z["plans"].astype(np.int64), z["front"]
+        print(f"Reusing the saved search ({cache.name}): changing the preference needs no new optimisation. "
+              f"Use --fresh to search again.")
+    else:
+        plans, front = search_front(pb, window, params, pop_size, generations, n_scenarios, held_out, seed)
+        np.savez_compressed(cache, plans=plans.astype(np.int32), front=front)
+    out = present_plan(pb, window, params, plans, front, preference, held_out)
+
     tag = f"w{window_index}_{preference}"
     out["table"].to_csv(results / f"recommended_plan_{tag}.csv", index=False)
     pd.DataFrame({"exp_profit": -out["front"][:, 0], "exp_waste_cost": out["front"][:, 1],
@@ -213,6 +234,7 @@ if __name__ == "__main__":
     parser.add_argument("--scenarios", type=int, default=40)
     parser.add_argument("--heldout", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--force", action="store_true", help="redo the earlier stages (data, forecaster, scenarios)")
+    parser.add_argument("--fresh", action="store_true", help="ignore the saved search and optimise again")
     a = parser.parse_args()
-    main(a.window, a.preference, a.pop, a.gens, a.scenarios, a.heldout, a.seed, a.force)
+    main(a.window, a.preference, a.pop, a.gens, a.scenarios, a.heldout, a.seed, a.force, fresh=a.fresh)

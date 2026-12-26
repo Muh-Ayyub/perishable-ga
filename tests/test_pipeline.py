@@ -91,7 +91,18 @@ def test_recommend_from_small():
         assert all((v == 0).all() for v in sm.violations(o["plan"][None], pb).values())
 
 
-TESTS = [test_choose_plan, test_stage_skipping, test_plan_table_matches_plan, test_recommend_from_small]
+def test_search_then_present_separately():
+    data, window = make_frame()
+    pb = sm.build_problem(window, data)
+    plans, front = pl.search_front(pb, window, PARAMS, pop_size=10, generations=3, n_scenarios=8, held_out=30, seed=0,
+                                   verbose=False)
+    assert plans.shape[1:] == pb.shape and front.shape == (len(plans), 3)
+    outs = {pref: pl.present_plan(pb, window, PARAMS, plans, front, pref, held_out=30) for pref in pl.PREFERENCES}
+    assert outs["profit"]["compare"]["recommended plan"]["profit"] >= outs["waste"]["compare"]["recommended plan"]["profit"] - 1e-9
+    assert outs["waste"]["compare"]["recommended plan"]["waste"] <= outs["profit"]["compare"]["recommended plan"]["waste"] + 1e-9
+
+
+TESTS = [test_choose_plan, test_stage_skipping, test_plan_table_matches_plan, test_recommend_from_small, test_search_then_present_separately]
 
 if __name__ == "__main__":
     for t in TESTS:
