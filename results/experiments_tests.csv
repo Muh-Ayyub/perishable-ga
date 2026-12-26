@@ -24,3 +24,18 @@ GA (no ML),window 0,5,5,0.378577,0.03125
 GA (no ML),window 1,5,5,0.36357699999999993,0.03125
 GA (no ML),window 2,5,5,0.333014,0.03125
 GA (no ML),window 3,5,5,0.369804,0.03125
+EA (no forecast),all windows,8,8,0.77348,0.00390625
+EA (no forecast),window 0,2,2,0.7887649999999999,0.25
+EA (no forecast),window 1,2,2,0.7594875000000001,0.25
+EA (no forecast),window 2,2,2,0.7982324999999999,0.25
+EA (no forecast),window 3,2,2,0.7474349999999998,0.25
+Simulated annealing,all windows,8,8,0.36816874999999993,0.00390625
+Simulated annealing,window 0,2,2,0.3241425,0.25
+Simulated annealing,window 1,2,2,0.43002250000000003,0.25
+Simulated annealing,window 2,2,2,0.342475,0.25
+Simulated annealing,window 3,2,2,0.3760349999999999,0.25
+Simulated annealing (improved),all windows,8,8,0.04566562499999996,0.00390625
+Simulated annealing (improved),window 0,2,2,0.04312250000000001,0.25
+Simulated annealing (improved),window 1,2,2,0.052880000000000094,0.25
+Simulated annealing (improved),window 2,2,2,0.04273749999999993,0.25
+Simulated annealing (improved),window 3,2,2,0.04392249999999981,0.25
