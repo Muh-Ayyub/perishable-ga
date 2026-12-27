@@ -1,0 +1,4 @@
+first,second,n_pairs,first_wins,mean_hv_gap,p_value
+GA (extended),GA,8,8,0.013340000000000005,0.00390625
+"GA (longer, plain)",GA,8,7,0.007899375000000028,0.0078125
+GA (extended),"GA (longer, plain)",8,7,0.005440624999999977,0.01171875
