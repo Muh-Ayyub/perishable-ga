@@ -131,14 +131,45 @@ def test_pure_variant_and_analysis():
             ex.save_npz(out_dir / f"w0_s{seed}_noml.npz", ex.run_noml(pb, window_base, PARAMS, seed, TINY, demand_h), TINY)
             ex.save_npz(out_dir / f"w0_s{seed}_pure.npz", ex.run_pure(pb, window_base, PARAMS, seed, TINY, demand_h), TINY)
             ex.save_npz(out_dir / f"w0_s{seed}_sa.npz", ex.run_sa(pb, window, PARAMS, seed, TINY, demand_h), TINY)
+            ex.save_npz(out_dir / f"w0_s{seed}_ga2.npz", ex.run_ga2(pb, window, PARAMS, seed, TINY, demand_h), TINY)
             ex.save_npz(out_dir / f"w0_s{seed}_sa2.npz", ex.run_sa(pb, window, PARAMS, seed, TINY, demand_h, improved=True), TINY)
         runs, _ = ex.load_results(out_dir)
-        assert all("noml_obj" in z and "pure_obj" in z and "sa_obj" in z and "sa2_obj" in z for z in runs.values())   # extras attach
+        assert all("noml_obj" in z and "pure_obj" in z and "sa_obj" in z and "sa2_obj" in z and "ga2_obj" in z for z in runs.values())   # extras attach
         df, tests, dom = ex.analyse(out_dir, Path(tmp) / "res", hv_samples=20_000)
         assert ex.PURE in set(df["method"]) and ex.NOML in set(df["method"])
         assert ((tests["rival"] == ex.PURE) & (tests["scope"] == "all windows")).any()
         assert "pure_dominated" in dom.columns and ex.SA in set(df["method"]) and "sa_dominated" in dom.columns
         assert ex.SA2 in set(df["method"]) and "sa2_dominated" in dom.columns
+        assert ex.GA2 in set(df["method"]) and "ga2_dominated" in dom.columns
+
+
+def test_extended_runs_and_analysis():
+    pb, window, demand_h, demand_c = tiny()
+    ext = dict(TINY, xpop=10, xgens=3, xscen=8)
+    out = ex.run_ga3(pb, window, PARAMS, 0, ext, demand_h, plus=True)
+    ctl = ex.run_ga3(pb, window, PARAMS, 0, ext, demand_h, plus=False)
+    assert out["ga3_obj"].shape == (10, 3) and ctl["ga3p_obj"].shape == (10, 3)
+    assert list(out["ga3_budget"]) == [10, 3, 8]
+    with tempfile.TemporaryDirectory() as tmp:
+        out_dir = Path(tmp) / "exp"
+        base = ex.baseline_arrays(pb, sm.repair(op.level_plan(pb, 0.4), pb), demand_h)
+        ex.save_npz(out_dir / "w0_base.npz", base, TINY)
+        for seed in range(2):
+            ex.save_npz(out_dir / f"w0_s{seed}.npz", ex.run_methods(pb, window, PARAMS, seed, TINY, demand_h, demand_c), TINY)
+        df0, _, _ = ex.analyse(out_dir, Path(tmp) / "res0", hv_samples=20_000)
+        for seed in range(2):
+            ex.save_npz(out_dir / f"w0_s{seed}_ga3.npz", ex.run_ga3(pb, window, PARAMS, seed, ext, demand_h, True), TINY)
+            ex.save_npz(out_dir / f"w0_s{seed}_ga3p.npz", ex.run_ga3(pb, window, PARAMS, seed, ext, demand_h, False), TINY)
+        df, tests, dom = ex.analyse(out_dir, Path(tmp) / "res", hv_samples=20_000)
+        assert ex.GA3 in set(df["method"]) and ex.GA3P in set(df["method"])
+        assert not tests["rival"].isin([ex.GA3, ex.GA3P]).any()          # extended runs are not "rivals of the GA"
+        ext_tests = __import__("pandas").read_csv(Path(tmp) / "res" / "experiments_extended_tests.csv")
+        assert set(ext_tests["first"]) == {ex.GA3, ex.GA3P} and (ext_tests["n_pairs"] == 2).all()
+        assert "ga_dominated_by_ga3" in dom.columns
+        # the earlier methods' numbers must not move when the extended runs are added (same reference box)
+        a = df0[df0["method"] == "GA"].set_index(["window", "seed"])["hv"]
+        b = df[df["method"] == "GA"].set_index(["window", "seed"])["hv"]
+        assert np.allclose(a.sort_index().to_numpy(), b.sort_index().to_numpy())
 
 
 def test_noml_check_and_bias():
@@ -155,7 +186,7 @@ def test_noml_check_and_bias():
 
 
 TESTS = [test_critical_ratio, test_random_search, test_hypervolume_helpers, test_run_methods_and_pairing,
-         test_baselines_and_analyse_end_to_end, test_noml_variant_and_analysis, test_pure_variant_and_analysis, test_noml_check_and_bias]
+         test_baselines_and_analyse_end_to_end, test_noml_variant_and_analysis, test_pure_variant_and_analysis, test_extended_runs_and_analysis, test_noml_check_and_bias]
 
 if __name__ == "__main__":
     for t in TESTS:

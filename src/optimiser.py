@@ -162,13 +162,17 @@ def level_plan(pb, level):
     return np.rint(v / pb.econ.case_pack).astype(np.int64)
 
 
-def initial_population(pb, pop_size, rng):
+SEED_LEVELS = (0.25, 0.40, 0.50, 0.60, 0.75, 0.90)
+LOW_SEED_LEVELS = (0.10, 0.15, 0.25, 0.40, 0.50, 0.60, 0.75, 0.90)      # the "lower levels" variant adds two low plans
+
+
+def initial_population(pb, pop_size, rng, seed_levels=SEED_LEVELS, base_range=(0.2, 0.85)):
     """A few classic plans (q25...q90) plus plans around them with random order levels per store-item row."""
     ns, ni, nd = pb.shape
-    seeds = [level_plan(pb, l) for l in (0.25, 0.40, 0.50, 0.60, 0.75, 0.90)]
+    seeds = [level_plan(pb, l) for l in seed_levels]
     plans = list(seeds[:pop_size])
     while len(plans) < pop_size:
-        base = rng.uniform(0.2, 0.85)
+        base = rng.uniform(*base_range)
         lev = np.clip(base + rng.normal(0, 0.10, (ns, ni, 1)), 0.05, 0.95)
         p = level_plan(pb, lev)
         plans.append(p)
@@ -188,13 +192,16 @@ def random_population(pb, pop_size, rng):
 
 
 LEVEL_GRID = np.linspace(0.25, 0.90, 14)          # order levels the forecast-guided mutation can jump to
+LOW_LEVEL_GRID = np.linspace(0.10, 0.90, 17)      # the "lower levels" variant can also jump to q10 ... q20
 
 
-def make_mutator(pb, p_gene=0.0005, p_series=0.005, n_transfers=3, p_relevel_row=0.006, p_relevel_item=0.02):
+def make_mutator(pb, p_gene=0.0005, p_series=0.005, n_transfers=3, p_relevel_row=0.006, p_relevel_item=0.02,
+                 levels=None):
     """Returns mutate(child, rng): the four small-change moves followed by repair. Used by the GA and by annealing."""
     ns, ni, nd = pb.shape
-    grid = np.stack([level_plan(pb, l) for l in LEVEL_GRID])          # (G, ns, ni, nd)
-    G = len(LEVEL_GRID)
+    levels = LEVEL_GRID if levels is None else levels
+    grid = np.stack([level_plan(pb, l) for l in levels])              # (G, ns, ni, nd)
+    G = len(levels)
     si, ii = np.arange(ns)[None, :, None], np.arange(ni)[None, None, :]
 
     def mutate(child, rng):
@@ -231,9 +238,9 @@ def make_mutator(pb, p_gene=0.0005, p_series=0.005, n_transfers=3, p_relevel_row
 
 
 def make_children_fn(pb, p_cross=0.9, p_gene=0.0005, p_series=0.005, n_transfers=3, p_relevel_row=0.006,
-                     p_relevel_item=0.02):
+                     p_relevel_item=0.02, levels=None):
     ns, ni, nd = pb.shape
-    mutate = make_mutator(pb, p_gene, p_series, n_transfers, p_relevel_row, p_relevel_item)
+    mutate = make_mutator(pb, p_gene, p_series, n_transfers, p_relevel_row, p_relevel_item, levels)
 
     def make(pop, ranks, crowd, rng):
         n = len(pop)
@@ -248,14 +255,70 @@ def make_children_fn(pb, p_cross=0.9, p_gene=0.0005, p_series=0.005, n_transfers
 
 
 # ----------------------------------------------------------------------------
+# The extended GA ("GA+"): the same NSGA-II, with changes made after seeing where the standard GA was weak
+# ----------------------------------------------------------------------------
+P_SHRINK_ROW, P_SHRINK_ITEM = 0.004, 0.01        # extra "order less" moves (reach lower-waste plans); fixed in advance
+
+
+def make_children_plus(pb, p_cross=0.9, elite_share=0.2, p_shrink_row=P_SHRINK_ROW, p_shrink_item=P_SHRINK_ITEM):
+    """Children for the extended GA. Compared with make_children_fn:
+
+    * crossover picks, per child, one of three block types: whole store-item rows (as before), whole items (all
+      stores of an item from one parent) or whole stores (all items of a store from one parent);
+    * two extra mutations that only order LESS: shrink one row by 5-50%, or shrink one item in every store by 5-40%;
+    * extra children made from the current front only (mutation, no crossover): a local-search step around the
+      best plans found so far, elite_share * population extra children per generation.
+    No starting-plan or forecast information is added.
+    """
+    ns, ni, nd = pb.shape
+    mutate = make_mutator(pb)
+
+    def mutate_plus(child, rng):
+        child = mutate(child, rng)                                        # the standard moves, then repair
+        n = len(child)
+        row_sel = rng.random((n, ns, ni, 1)) < p_shrink_row
+        row_f = rng.uniform(0.5, 0.95, (n, ns, ni, 1))
+        child = np.where(row_sel, np.floor(child * row_f), child)
+        item_sel = rng.random((n, 1, ni, 1)) < p_shrink_item
+        item_f = rng.uniform(0.6, 0.95, (n, 1, ni, 1))
+        child = np.where(item_sel, np.floor(child * item_f), child)
+        return child.astype(np.int64)                                     # shrinking never breaks a limit
+
+    def make(pop, ranks, crowd, rng):
+        n = len(pop)
+        a = pop[tournament(ranks, crowd, n, rng)]
+        b = pop[tournament(ranks, crowd, n, rng)]
+        kind = rng.integers(0, 3, n)[:, None, None, None]
+        by_row = rng.random((n, ns, ni, 1)) < 0.5
+        by_item = np.broadcast_to(rng.random((n, 1, ni, 1)) < 0.5, (n, ns, ni, 1))
+        by_store = np.broadcast_to(rng.random((n, ns, 1, 1)) < 0.5, (n, ns, ni, 1))
+        take_b = np.where(kind == 0, by_row, np.where(kind == 1, by_item, by_store))
+        take_b = take_b & (rng.random((n, 1, 1, 1)) < p_cross)
+        children = mutate_plus(np.where(take_b, b, a).astype(np.int64), rng)
+        front = np.flatnonzero(ranks == 0)
+        n_elite = max(1, int(round(elite_share * n)))
+        elite = mutate_plus(pop[rng.choice(front, n_elite)].copy(), rng)
+        return np.concatenate([children, elite])
+
+    return make
+
+
+# ----------------------------------------------------------------------------
 # Running the optimiser on one window
 # ----------------------------------------------------------------------------
-def optimise(pb, scenario_fn, pop_size=100, generations=150, seed=0, verbose=True, on_generation=None, pure=False):
+def optimise(pb, scenario_fn, pop_size=100, generations=150, seed=0, verbose=True, on_generation=None, pure=False,
+             low_levels=False, plus=False):
     """scenario_fn(gen) -> demand (N, ns, ni, nd): the fresh scenario batch for that generation.
 
     pure=True: a plain evolutionary algorithm with no forecast help. The population starts from random plans and
     the forecast-guided re-level mutation is switched off. Generic mutations are used more often, because random
     plans are far from good ones (these rates were fixed in advance, not tuned on the test windows).
+
+    low_levels=True: the GA is otherwise unchanged, but its starting plans and its re-level move may also use the
+    low order levels q10 to q20 (two extra starting plans, a wider level grid), to reach lower-waste plans.
+
+    plus=True: the extended GA (make_children_plus): three crossover types, order-less mutations and extra children
+    from the current front. Starting plans are the standard forecast-built ones.
 
     on_generation(gen, pop, F), if given, is called after every generation (used to track convergence).
     """
@@ -282,6 +345,12 @@ def optimise(pb, scenario_fn, pop_size=100, generations=150, seed=0, verbose=Tru
         pop = random_population(pb, pop_size, rng)
         children = make_children_fn(pb, p_gene=0.01, p_series=0.02, n_transfers=10, p_relevel_row=0.0,
                                     p_relevel_item=0.0)
+    elif low_levels:
+        pop = initial_population(pb, pop_size, rng, LOW_SEED_LEVELS, (0.1, 0.85))
+        children = make_children_fn(pb, levels=LOW_LEVEL_GRID)
+    elif plus:
+        pop = initial_population(pb, pop_size, rng)
+        children = make_children_plus(pb)
     else:
         pop = initial_population(pb, pop_size, rng)
         children = make_children_fn(pb)

@@ -221,6 +221,57 @@ def test_simulated_annealing_improved():
     assert (plans2 == plans).all()
 
 
+def test_lower_levels_variant():
+    pb, mu = small_problem()
+    ns, ni, nd = pb.shape
+    pop = op.initial_population(pb, 20, np.random.default_rng(0), op.LOW_SEED_LEVELS, (0.1, 0.85))
+    assert pop.shape == (20,) + pb.shape and all((x == 0).all() for x in sm.violations(pop, pb).values())
+    default = op.initial_population(pb, 20, np.random.default_rng(0))
+    assert pop.sum() <= default.sum() * 1.0001                          # extra low plans: never more stock overall
+
+    def scen(gen):
+        return np.random.default_rng(500 + gen).poisson(np.broadcast_to(mu, (ns, ni, nd)),
+                                                         size=(30, ns, ni, nd)).astype(np.int64)
+
+    out, F, _ = op.optimise(pb, scen, pop_size=20, generations=8, seed=4, verbose=False, low_levels=True)
+    assert all((x == 0).all() for x in sm.violations(out, pb).values())
+    again, _, _ = op.optimise(pb, scen, pop_size=20, generations=8, seed=4, verbose=False, low_levels=True)
+    assert (again == out).all()
+    base, _, _ = op.optimise(pb, scen, pop_size=20, generations=8, seed=4, verbose=False)
+    assert base.shape == out.shape                                      # the normal GA path still works
+
+
+def test_extended_ga():
+    pb, mu = small_problem()
+    ns, ni, nd = pb.shape
+    pop = op.initial_population(pb, 20, np.random.default_rng(0))
+    F = np.random.default_rng(1).random((20, 3))
+    ranks, crowd = op.rank_and_crowd(F)
+    make = op.make_children_plus(pb, elite_share=0.25)
+    kids = make(pop, ranks, crowd, np.random.default_rng(2))
+    assert kids.shape == (20 + 5,) + pb.shape                           # 20 children + 5 elite children
+    assert all((x == 0).all() for x in sm.violations(kids, pb).values())
+    assert (kids >= 0).all()
+    # the "order less" moves only reduce orders: shrink every row of identical parents and the totals must fall
+    quiet = op.make_children_plus(pb, p_cross=0.0, p_shrink_row=1.0, p_shrink_item=0.0)
+    same = np.broadcast_to(pop[:1], pop.shape).copy()
+    out = quiet(same, np.zeros(20, dtype=int), np.zeros(20), np.random.default_rng(3))
+    assert (out.reshape(len(out), -1).sum(axis=1) < pop[0].sum() * 0.97).all()
+    assert all((x == 0).all() for x in sm.violations(out, pb).values())
+
+    def scen(gen):
+        return np.random.default_rng(700 + gen).poisson(np.broadcast_to(mu, (ns, ni, nd)),
+                                                         size=(30, ns, ni, nd)).astype(np.int64)
+
+    out, F2, hist = op.optimise(pb, scen, pop_size=20, generations=6, seed=5, verbose=False, plus=True)
+    assert out.shape == (20,) + pb.shape and len(hist) == 7
+    assert all((x == 0).all() for x in sm.violations(out, pb).values())
+    again, _, _ = op.optimise(pb, scen, pop_size=20, generations=6, seed=5, verbose=False, plus=True)
+    assert (again == out).all()                                         # deterministic for a seed
+    base, _, _ = op.optimise(pb, scen, pop_size=20, generations=6, seed=5, verbose=False)
+    assert base.shape == out.shape                                      # the standard GA path is unchanged
+
+
 def test_end_to_end_small_beats_simple_plans():
     pb, mu = small_problem()
     ns, ni, nd = pb.shape
@@ -247,6 +298,8 @@ TESTS = [test_non_dominated_sort, test_crowding_distance, test_select_survivors_
          test_nsga2_on_toy_problem, test_hypervolume, test_level_plan_and_initial_population,
          test_children_are_legal_and_mixed, test_relevel_mutation_jumps_to_quantile_plans,
          test_transfer_keeps_total_before_repair, test_pure_population_and_run, test_simulated_annealing, test_simulated_annealing_improved,
+         test_lower_levels_variant,
+         test_extended_ga,
          test_end_to_end_small_beats_simple_plans]
 
 if __name__ == "__main__":

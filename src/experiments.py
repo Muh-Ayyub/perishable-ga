@@ -23,6 +23,9 @@ Commands (run from the project root):
     python src/experiments.py runpure --windows 0 1 2 3 --seeds 0 1   # plain EA, no forecast help (optional)
     python src/experiments.py runsa --windows 0 1 2 3 --seeds 0 1     # simulated annealing rival (optional)
     python src/experiments.py runsa2 --windows 0 1 2 3 --seeds 0 1    # improved annealing (made after seeing runsa)
+    python src/experiments.py runga2 --windows 0 1 2 3 --seeds 0 1    # GA that may also order low levels (extra row)
+    python src/experiments.py runga3 --windows 0 1 2 3 --seeds 0 1    # extended GA: new operators, larger budget
+    python src/experiments.py runga3p --windows 0 1 2 3 --seeds 0 1   # control: same larger budget, standard GA
     python src/experiments.py checknoml                     # sanity check of the no-ML variant (about 1 minute)
     python src/experiments.py analyse                       # tables, tests and plots from whatever has finished
 
@@ -60,6 +63,10 @@ NOML = "GA (no ML)"
 PURE = "EA (no forecast)"
 SA = "Simulated annealing"
 SA2 = "Simulated annealing (improved)"
+GA2 = "GA (lower levels)"
+GA3 = "GA (extended)"
+GA3P = "GA (longer, plain)"
+EXT_DEFAULTS = dict(xpop=80, xgens=150, xscen=60)       # budget of the extended runs (about 3x the standard GA)
 
 
 # ----------------------------------------------------------------------------
@@ -291,6 +298,39 @@ def run_pure(pb, window_base, params, seed, s, demand_h):
     return out
 
 
+def run_ga2(pb, window, params, seed, s, demand_h):
+    """The GA with one change made after seeing the annealing results: it may also order low levels (q10 to q20)."""
+    def scenario_fn(gen):
+        return sc.generate_scenarios(window, params, s["scenarios"], seed=seed * 10_000 + gen).demand
+
+    t0 = time.time()
+    pop, _, _ = op.optimise(pb, scenario_fn, s["pop"], s["gens"], seed, verbose=False, low_levels=True)
+    seconds = time.time() - t0
+    out = {f"ga2_{k}": v for k, v in held_out_eval(pop, pb, demand_h).items()}
+    out["ga2_seconds"] = seconds
+    return out
+
+
+def run_ga3(pb, window, params, seed, s, demand_h, plus=True):
+    """The extended GA (plus=True) or the same larger budget with the standard GA operators (plus=False).
+
+    Both use population xpop, xgens generations and xscen fresh scenarios per generation. The second one is the
+    control: it separates the effect of the extra budget from the effect of the new operators.
+    """
+    tag = "ga3" if plus else "ga3p"
+
+    def scenario_fn(gen):
+        return sc.generate_scenarios(window, params, s["xscen"], seed=seed * 10_000 + gen).demand
+
+    t0 = time.time()
+    pop, _, _ = op.optimise(pb, scenario_fn, s["xpop"], s["xgens"], seed, verbose=False, plus=plus)
+    seconds = time.time() - t0
+    out = {f"{tag}_{k}": v for k, v in held_out_eval(pop, pb, demand_h).items()}
+    out[f"{tag}_seconds"] = seconds
+    out[f"{tag}_budget"] = np.array([s["xpop"], s["xgens"], s["xscen"]])
+    return out
+
+
 def run_sa(pb, window, params, seed, s, demand_h, improved=False):
     """Parallel simulated annealing: same starts, moves, scenarios and evaluation budget as one GA run.
 
@@ -394,6 +434,38 @@ def cmd_runpure(windows, seeds, settings, out_dir=OUT_DIR, force=False):
             print(f"  finished in {arrays['pure_seconds'] / 60:.1f} min", flush=True)
 
 
+def cmd_runga2(windows, seeds, settings, out_dir=OUT_DIR, force=False):
+    for w in windows:
+        start, window, params, pb, demand_h, _ = window_setup(w, settings)
+        for seed in seeds:
+            path = out_dir / f"w{w}_s{seed}_ga2.npz"
+            if path.exists() and not force:
+                print(f"window {w} seed {seed}: lower-levels GA done already, skipping")
+                continue
+            print(f"window {w} ({start.date()}) seed {seed}: running the GA with lower levels ...", flush=True)
+            arrays = run_ga2(pb, window, params, seed, settings, demand_h)
+            save_npz(path, arrays, settings)
+            print(f"  finished in {arrays['ga2_seconds'] / 60:.1f} min", flush=True)
+
+
+def cmd_runga3(windows, seeds, settings, out_dir=OUT_DIR, force=False, plus=True):
+    tag, label = ("ga3", "extended GA") if plus else ("ga3p", "longer plain GA")
+    saved = {k: v for k, v in settings.items() if k in SETTINGS}        # keep the file settings identical to the rest
+    for w in windows:
+        start, window, params, pb, demand_h, _ = window_setup(w, settings)
+        for seed in seeds:
+            path = out_dir / f"w{w}_s{seed}_{tag}.npz"
+            if path.exists() and not force:
+                print(f"window {w} seed {seed}: {label} done already, skipping")
+                continue
+            print(f"window {w} ({start.date()}) seed {seed}: running the {label} "
+                  f"(pop {settings['xpop']}, {settings['xgens']} generations, {settings['xscen']} scenarios) ...",
+                  flush=True)
+            arrays = run_ga3(pb, window, params, seed, settings, demand_h, plus=plus)
+            save_npz(path, arrays, saved)
+            print(f"  finished in {arrays[tag + '_seconds'] / 60:.1f} min", flush=True)
+
+
 def cmd_runsa(windows, seeds, settings, out_dir=OUT_DIR, force=False, improved=False):
     tag = "sa2" if improved else "sa"
     for w in windows:
@@ -468,7 +540,7 @@ def load_results(out_dir=OUT_DIR):
             continue
         run_settings.add(json.dumps(cfg, sort_keys=True))
         seed = int(name.split("_s")[1].split("_")[0])
-        if name.endswith("_noml") or name.endswith("_pure") or name.endswith("_sa") or name.endswith("_sa2"):
+        if name.endswith(("_noml", "_pure", "_sa", "_sa2", "_ga2", "_ga3", "_ga3p")):
             extra.append(((w, seed), z))
         else:
             runs[(w, seed)] = z
@@ -501,7 +573,7 @@ def hv_norm(F, lo, ref, n=200_000, seed=0):
 
 def method_arrays(runs, base, w, seed, method):
     key = {"GA": "ga", "Starting plans": "start", "Random search": "rs", "Simple plans": "simple", "ML policy": "ml",
-           NOML: "noml", PURE: "pure", SA: "sa", SA2: "sa2"}[method]
+           NOML: "noml", PURE: "pure", SA: "sa", SA2: "sa2", GA2: "ga2", GA3: "ga3", GA3P: "ga3p"}[method]
     src = base[w] if method in ("Simple plans", "ML policy") else runs[(w, seed)]
     return src[f"{key}_obj"], src[f"{key}_real_profit"], src[f"{key}_real_waste"]
 
@@ -522,7 +594,10 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
     methods = (METHODS + ([NOML] if any("noml_obj" in z for z in runs.values()) else [])
                + ([PURE] if any("pure_obj" in z for z in runs.values()) else [])
                + ([SA] if any("sa_obj" in z for z in runs.values()) else [])
-               + ([SA2] if any("sa2_obj" in z for z in runs.values()) else []))
+               + ([SA2] if any("sa2_obj" in z for z in runs.values()) else [])
+               + ([GA2] if any("ga2_obj" in z for z in runs.values()) else [])
+               + ([GA3] if any("ga3_obj" in z for z in runs.values()) else [])
+               + ([GA3P] if any("ga3p_obj" in z for z in runs.values()) else []))
     missing = [w for w in windows if w not in base]
     if missing:
         raise SystemExit(f"Missing fixed-plan results for windows {missing}; run the 'prepare' command.")
@@ -535,8 +610,9 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
                 fronts += [z["ga_obj"], z["start_obj"], z["rs_obj"]] + ([z["noml_obj"]] if "noml_obj" in z else []) \
                           + ([z["pure_obj"]] if "pure_obj" in z else []) \
                           + ([z["sa_obj"]] if "sa_obj" in z else []) \
-                          + ([z["sa2_obj"]] if "sa2_obj" in z else [])
-        boxes[w] = reference_box(fronts)
+                          + ([z["sa2_obj"]] if "sa2_obj" in z else []) \
+                          + ([z["ga2_obj"]] if "ga2_obj" in z else [])
+        boxes[w] = reference_box(fronts)      # the extended runs are NOT in this box, so earlier numbers do not move
 
     rows, dom_rows = [], []
     for (w, s) in sorted(runs):
@@ -549,6 +625,12 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
             if m == SA and "sa_obj" not in runs[(w, s)]:
                 continue
             if m == SA2 and "sa2_obj" not in runs[(w, s)]:
+                continue
+            if m == GA2 and "ga2_obj" not in runs[(w, s)]:
+                continue
+            if m == GA3 and "ga3_obj" not in runs[(w, s)]:
+                continue
+            if m == GA3P and "ga3p_obj" not in runs[(w, s)]:
                 continue
             F, rp, rw = method_arrays(runs, base, w, s, m)
             nd = op.non_dominated_sort(F) == 0
@@ -569,12 +651,18 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
                              sa_dominated=(dominated_share(nd_front(runs[(w, s)]["sa_obj"]), ga)
                                            if "sa_obj" in runs[(w, s)] else np.nan),
                              sa2_dominated=(dominated_share(nd_front(runs[(w, s)]["sa2_obj"]), ga)
-                                            if "sa2_obj" in runs[(w, s)] else np.nan)))
+                                            if "sa2_obj" in runs[(w, s)] else np.nan),
+                             ga2_dominated=(dominated_share(nd_front(runs[(w, s)]["ga2_obj"]), ga)
+                                            if "ga2_obj" in runs[(w, s)] else np.nan),
+                             ga_dominated_by_ga3=(dominated_share(ga, nd_front(runs[(w, s)]["ga3_obj"]))
+                                                  if "ga3_obj" in runs[(w, s)] else np.nan),
+                             ga_dominated_by_ga3p=(dominated_share(ga, nd_front(runs[(w, s)]["ga3p_obj"]))
+                                                   if "ga3p_obj" in runs[(w, s)] else np.nan)))
     df = pd.DataFrame(rows)
     dom = pd.DataFrame(dom_rows)
 
     tests = []
-    for other in methods[1:]:
+    for other in [m for m in methods[1:] if m not in (GA3, GA3P)]:
         piv = (df[df["method"].isin(["GA", other])].pivot_table(index=["window", "seed"], columns="method", values="hv")
                .dropna())
         scopes = [("all windows", piv)] + [(f"window {w}", piv.xs(w, level="window")) for w in windows]
@@ -588,10 +676,30 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
                               mean_hv_gap=float(d.mean()), p_value=float(pval)))
     tests = pd.DataFrame(tests)
 
+    # the extended runs are compared the other way round: is the new version better than the standard GA?
+    ext = []
+    for first, second in ((GA3, "GA"), (GA3P, "GA"), (GA3, GA3P)):
+        if first not in methods or second not in methods:
+            continue
+        piv = (df[df["method"].isin([first, second])].pivot_table(index=["window", "seed"], columns="method",
+                                                                    values="hv").dropna())
+        if len(piv) == 0:
+            continue
+        d = (piv[first] - piv[second]).to_numpy()
+        try:
+            pval = wilcoxon(d, alternative="greater").pvalue if np.any(d != 0) else 1.0
+        except ValueError:
+            pval = float("nan")
+        ext.append(dict(first=first, second=second, n_pairs=len(d), first_wins=int((d > 0).sum()),
+                        mean_hv_gap=float(d.mean()), p_value=float(pval)))
+    ext = pd.DataFrame(ext)
+
     results_dir = Path(results_dir)
     results_dir.mkdir(parents=True, exist_ok=True)
     df.to_csv(results_dir / "experiments_summary.csv", index=False)
     tests.to_csv(results_dir / "experiments_tests.csv", index=False)
+    if len(ext):
+        ext.to_csv(results_dir / "experiments_extended_tests.csv", index=False)
     dom.to_csv(results_dir / "experiments_dominance.csv", index=False)
 
     summary = df.groupby("method").agg(
@@ -604,9 +712,13 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
         print(summary)
         print("\nWilcoxon signed-rank, one-sided: is the GA's hypervolume larger than the rival's?")
         print(tests.to_string(index=False))
+        if len(ext):
+            print("\nExtended runs, one-sided Wilcoxon: is the first method's hypervolume larger than the second's?")
+            print(ext.to_string(index=False))
         print("\nShare of the rival's plans that some GA plan dominates (mean over runs):")
         print(dom[["simple_dominated", "ml_dominated", "start_dominated", "rs_dominated", "noml_dominated",
-                  "pure_dominated", "sa_dominated", "sa2_dominated"]].mean().dropna().to_string())
+                  "pure_dominated", "sa_dominated", "sa2_dominated", "ga2_dominated", "ga_dominated_by_ga3",
+                  "ga_dominated_by_ga3p"]].mean().dropna().to_string())
         print(f"\nGA time per run: {np.mean([z['ga_seconds'] for z in runs.values()]) / 60:.1f} min; "
               f"random search: {np.mean([z['rs_seconds'] for z in runs.values()]) / 60:.1f} min")
 
@@ -665,7 +777,8 @@ def analyse(out_dir=OUT_DIR, results_dir=Path("results"), hv_samples=200_000):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("prepare", "run", "runnoml", "runpure", "runsa", "runsa2", "checknoml"):
+    for name in ("prepare", "run", "runnoml", "runpure", "runsa", "runsa2", "runga2", "runga3", "runga3p",
+                 "checknoml"):
         p = sub.add_parser(name)
         p.add_argument("--windows", type=int, nargs="+", default=[0, 1, 2, 3])
         p.add_argument("--pop", type=int, default=SETTINGS["pop"])
@@ -673,9 +786,13 @@ if __name__ == "__main__":
         p.add_argument("--scenarios", type=int, default=SETTINGS["scenarios"])
         p.add_argument("--heldout", type=int, default=SETTINGS["heldout"])
         p.add_argument("--force", action="store_true")
-        if name in ("run", "runnoml", "runpure", "runsa", "runsa2"):
+        if name in ("runga3", "runga3p"):
+            p.add_argument("--xpop", type=int, default=EXT_DEFAULTS["xpop"])
+            p.add_argument("--xgens", type=int, default=EXT_DEFAULTS["xgens"])
+            p.add_argument("--xscen", type=int, default=EXT_DEFAULTS["xscen"])
+        if name in ("run", "runnoml", "runpure", "runsa", "runsa2", "runga2", "runga3", "runga3p"):
             p.add_argument("--seeds", type=int, nargs="+",
-                           default=[0, 1] if name in ("runpure", "runsa", "runsa2") else [0, 1, 2, 3, 4])
+                           default=[0, 1] if name != "run" and name != "runnoml" else [0, 1, 2, 3, 4])
     sub.add_parser("analyse")
     a = parser.parse_args()
     if a.cmd == "analyse":
@@ -690,6 +807,11 @@ if __name__ == "__main__":
             cmd_runpure(a.windows, a.seeds, s, force=a.force)
         elif a.cmd == "runsa":
             cmd_runsa(a.windows, a.seeds, s, force=a.force)
+        elif a.cmd == "runga2":
+            cmd_runga2(a.windows, a.seeds, s, force=a.force)
+        elif a.cmd in ("runga3", "runga3p"):
+            s.update(xpop=a.xpop, xgens=a.xgens, xscen=a.xscen)
+            cmd_runga3(a.windows, a.seeds, s, force=a.force, plus=(a.cmd == "runga3"))
         elif a.cmd == "runsa2":
             cmd_runsa(a.windows, a.seeds, s, force=a.force, improved=True)
         elif a.cmd == "checknoml":
