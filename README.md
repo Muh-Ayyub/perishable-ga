@@ -44,3 +44,4 @@ python tests/test_pipeline.py
 Shelf life 3 days; unit cost 70% of price; lost-sale penalty 25% of price; transport 5% of price; cases of 6 units;
 truck capacity 1.25x a store's typical daily demand; depot supply 1.15x an item's typical chain-wide daily demand;
 budget 1.1x the cost of ordering the median forecast. All are in `Economics` in `src/simulator.py`.
+Reproducible demo: `python src/pipeline.py --window 0 --pop 60 --gens 100 --preference profit` reuses the saved search and reproduces the report's prototype numbers in seconds. `--gens 30 --pop 40` is only a quick smoke test and gives a weaker plan.
